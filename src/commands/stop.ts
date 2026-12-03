@@ -17,7 +17,7 @@ export async function stopOwned(ctx: CtxWithConfig, statuses: PortStatus[], proc
   }
   const owned = statuses.filter((s) => s.pid !== null && s.worktree !== null);
   for (const s of owned) killTree(s.pid!);
-  ctx.store.clearState();
+  if (state) ctx.store.clearState();
 
   const deadline = Date.now() + FREE_TIMEOUT_MS;
   for (;;) {

@@ -55,7 +55,10 @@ Proxy mode (wts_status / wts_port say "mode: proxy"): here you DO start your wor
   Assigned ports sit behind the proxy; they are not for the user to open.
 - If wts_status reports a fixed port held by something other than the wts proxy (fixedPortHolders), tell the user what
   holds it and how to free it (its advice). Do not kill it yourself and do not work around it.
-- If wts_status reports warnings (e.g. a worktree whose wts.json is in another mode), pass them on to the user.`;
+- If wts_status reports warnings (e.g. a worktree whose wts.json is in another mode), pass them on to the user.
+Resources (wts.json "resources", e.g. a database or folder per worktree): wts creates your worktree's own the first time
+wts_switch or wts_port runs there, and hands their values to the env. Do not create or drop them yourself. If a tool
+result says a create failed, nothing was started: tell the user the reason from the output.`;
 
 const NL = String.fromCharCode(10);
 

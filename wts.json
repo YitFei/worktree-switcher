@@ -1,7 +1,19 @@
 {
   "readyTimeoutSec": 30,
+  "resources": {
+    "scratch": {
+      "dir": "examples/demo",
+      "create": "node resource.cjs create {worktree}",
+      "drop": "node resource.cjs drop \"{scratch.path}\""
+    }
+  },
   "services": {
-    "api": { "dir": "examples/demo", "port": 4241, "cmd": "node api.cjs", "env": { "PORT": "{self.port}" } },
+    "api": {
+      "dir": "examples/demo",
+      "port": 4241,
+      "cmd": "node api.cjs",
+      "env": { "PORT": "{self.port}", "DATA_DIR": "{scratch.path}" }
+    },
     "web": {
       "dir": "examples/demo",
       "port": 4173,

@@ -2,6 +2,7 @@ import { describe } from "../owner.js";
 import { snapshot } from "../platform/win.js";
 import { inspect, label, ports, type CtxWithConfig } from "../context.js";
 import { proxyStatus } from "./select.js";
+import { resourceSummary } from "./resources.js";
 
 export async function status(ctx: CtxWithConfig): Promise<void> {
   if (ctx.config.mode === "proxy") return proxyStatus(ctx);
@@ -12,6 +13,8 @@ export async function status(ctx: CtxWithConfig): Promise<void> {
   console.log(`worktree: ${label(ctx.current, ctx.current)}`);
   console.log(`lock:     ${lock ? `${label(lock.worktree, ctx.current)} since ${lock.time}${lock.note ? ` — ${lock.note}` : ""}` : "none"}`);
   if (state) console.log(`started:  ${label(state.owner, ctx.current)} at ${state.startedAt}`);
+  const resources = resourceSummary(ctx);
+  if (resources) console.log(`resources: ${resources}`);
   console.log("");
 
   for (const s of inspect(ctx, snap.listeners, snap.procs, state)) {
