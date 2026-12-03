@@ -59,3 +59,19 @@ test("a lock held by another worktree is reported as refused and nothing starts"
   await client.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("wts_port gives the env of each service (run mode: fixed ports)", async () => {
+  const dir = tempRepo(false);
+  fs.writeFileSync(
+    path.join(dir, "wts.json"),
+    JSON.stringify({ services: { api: { port: 47241, cmd: "x" }, web: { port: 47173, cmd: "y", env: { API_URL: "http://localhost:{api.port}", NAME: "{worktree}" } } } }),
+  );
+  const client = await connect(dir);
+  const r = await client.callTool({ name: "wts_port", arguments: {} });
+  const sc = r.structuredContent as { mode: string; env: Record<string, Record<string, string>> };
+  assert.ok(!r.isError);
+  assert.equal(sc.mode, "run");
+  assert.deepEqual(sc.env, { api: {}, web: { API_URL: "http://localhost:47241", NAME: path.basename(dir) } });
+  await client.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});

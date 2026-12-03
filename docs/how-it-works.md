@@ -8,7 +8,8 @@ see [why.md](why.md).
 ```
 src/
   cli.ts            argument parsing, one case per command
-  config.ts         wts.json: parse and validate (mode, services, port ranges)
+  config.ts         wts.json: parse and validate (mode, services, port ranges, env templates)
+  env.ts            templates ({worktree}, {self.port}, {<service>.port}): parse, check, render
   context.ts        loadContext: current worktree, the repo's worktrees, the Store; remembers the repo
   git.ts            git rev-parse / worktree list
   state.ts          Store (<git-common-dir>/wts/): state.json, lock.json, logs; checkLock
@@ -21,7 +22,7 @@ src/
   init.ts           wts init / wts_init: detect frameworks and ports, propose wts.json
   hook.ts           Claude Code PreToolUse guard
   mcp.ts            MCP server: tools and instructions for agents
-  commands/         status, switch (+restart), stop, logs, lock, focus, select (proxy), watch, setup
+  commands/         status, switch (+restart), stop, logs, lock, focus, select (proxy), env, watch, setup
   focus/            focus sources for Auto mode: Orca's state DB, ~/.wts/focus.json
   platform/win.ts   Windows: listeners, process snapshot (exe, command line, cwd), kill tree
   platform/widget.ts  the floating button / tray icon (PowerShell + WinForms) and its IPC
@@ -100,6 +101,10 @@ going to the log file. Two Windows details force this shape:
   shell non-detached, the servers would die when `wts switch` exits. The runner is detached, so
   it survives; its own children stay in *its* job, so the whole tree dies if the runner is killed.
 
+**Env.** Before stopping anything, `switch` renders every service's `env` with the fixed ports
+(`commands/env.ts` → `env.ts`), so a value that cannot be rendered leaves the old servers running.
+The runner is spawned with that env added to wts's own; the log header lists the names only.
+
 `wts restart` is `switch` with `restart: true`: it stops this worktree's servers and starts them
 again even though they already serve the ports.
 
@@ -120,8 +125,20 @@ above. When a worktree has several candidates, the one on its assigned port wins
 - a worktree already running a service inside the range keeps (or adopts) that port;
 - otherwise it gives the lowest port in the range that no worktree holds and nothing listens on.
 
-`startHint()` turns an assigned port into a start command for the detected framework, e.g.
-`npm run dev -- --port 5175 --strictPort`. `wts port`, `wts status` and `wts_status` show it.
+`startHint()` turns an assigned port into a start command: the service's own `cmd` when
+wts.json has one, else one for the detected framework, e.g. `npm run dev -- --port 5175 --strictPort`.
+When the service has an `env`, the command is wrapped in `wts env <service> -- …`.
+`wts port`, `wts status` and `wts_status` show it.
+
+### Env templates (`env.ts`)
+
+Templates are parsed (`parseTemplate`: text and `{token}` parts, `{{`/`}}` literal) and checked
+against the service names when wts.json loads (`checkTemplate`), so an unknown token fails every
+command with the key that holds it. They are rendered later (`renderEnv`) from a `Vars` object:
+the worktree path and its ports, fixed ones in run mode, assigned ones (`planPorts().mine`) in
+proxy mode. `wts env <service> -- <cmd>` runs the command through the shell with the env merged
+in (`mergeEnv`: on Windows a name replaces any other casing of it), ignores Ctrl+C itself so the
+child can exit first, and exits with the child's code.
 
 ### The forwarder (`proxy.ts`)
 

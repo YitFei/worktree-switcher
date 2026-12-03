@@ -6,6 +6,18 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Per-worktree env: services in wts.json take an optional `env` map whose values are templates
+  (`{worktree}`, `{self.port}`, `{<service>.port}`). Run mode sets it on the services wts starts;
+  in proxy mode it uses the worktree's assigned ports, so several worktrees can run and be tested
+  at once, each frontend talking to its own backend. Unknown tokens are an error when wts.json loads.
+- `wts env [service] [--dotenv]` prints the values; `wts env <service> -- <command>` runs a command
+  with them. Proxy-mode start hints use it, and `wts port` / the `wts_port` MCP tool show the env.
+
+### Changed
+- Proxy mode: a service's `cmd`, when set, is used in its start hint.
+- Demo: `web.cjs` reads its API address from `API_URL`, and both servers listen on `PORT` when set.
+
 ## [0.1.3] - 2026-10-28
 
 ### Changed

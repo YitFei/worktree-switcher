@@ -8,10 +8,14 @@ dependencies:
 | `web` (`web.cjs`) | 4173 | a button in the worktree's own colour, labelled with the worktree's name |
 | `api` (`api.cjs`) | 4241 | JSON with the worktree it was started from |
 
+The page also shows which api answered it, and through which address: `web.cjs` calls the api at
+`API_URL`, which `wts.json` sets per worktree (`"API_URL": "http://localhost:{api.port}/"`).
+
 A git worktree is a full copy of the repository, so **every worktree of this repo is a demo
 worktree**. Each one picks its button colour from its folder name, so two worktrees look
 different without any setup. Like Vite, each server takes the first free port from its fixed port
-upward, so the same files work in both modes.
+upward, so the same files work in both modes; when `PORT` is set (wts.json's `env`), they listen
+exactly there.
 
 ## Run mode (the root `wts.json`) — wts starts and stops the servers
 
@@ -37,8 +41,10 @@ Replace the root `wts.json` in each worktree with:
 {
   "mode": "proxy",
   "services": {
-    "api": { "port": 4241, "targets": "4242-4299" },
-    "web": { "port": 4173, "targets": "4174-4199" }
+    "api": { "dir": "examples/demo", "port": 4241, "targets": "4242-4299", "cmd": "node api.cjs",
+             "env": { "PORT": "{self.port}" } },
+    "web": { "dir": "examples/demo", "port": 4173, "targets": "4174-4199", "cmd": "node web.cjs",
+             "env": { "PORT": "{self.port}", "API_URL": "http://localhost:{api.port}/" } }
   }
 }
 ```
@@ -46,16 +52,20 @@ Replace the root `wts.json` in each worktree with:
 ```sh
 wts watch                                    # terminal 1: the floating button + the proxy on 4173 / 4241
 
-cd ../wts-a && wts port                      # which ports wts-a should use, and the commands
-cd ../wts-a/examples/demo && node web.cjs    # takes 4174 (4173 is held by the proxy)
-cd ../wts-a/examples/demo && node api.cjs    # takes 4242
-cd ../wts-b/examples/demo && node web.cjs    # 4175
-cd ../wts-b/examples/demo && node api.cjs    # 4243
+cd ../wts-a && wts port                      # which ports wts-a should use, its env, and the commands
+cd ../wts-a/examples/demo && wts env api -- node api.cjs    # 4242
+cd ../wts-a/examples/demo && wts env web -- node web.cjs    # 4174, API_URL=http://localhost:4242/
+cd ../wts-b/examples/demo && wts env api -- node api.cjs    # 4243
+cd ../wts-b/examples/demo && wts env web -- node web.cjs    # 4175, API_URL=http://localhost:4243/
 
 cd ../wts-a && wts switch    # http://localhost:4173 shows wts-a — instantly, nothing stopped
 cd ../wts-b && wts switch    # refresh: wts-b; wts-a's servers keep running
 wts status                   # every worktree's ports and which one is selected
 ```
+
+Both worktrees run at the same time, each web calling its own api: open http://localhost:4174
+(wts-a) and http://localhost:4175 (wts-b) side by side, e.g. for two test runs at once. Without
+`env`, both pages would call the fixed api port 4241, i.e. whichever worktree is selected.
 
 Stop wts-b's `web.cjs` and refresh: the proxy answers with a page saying which server to start.
 
