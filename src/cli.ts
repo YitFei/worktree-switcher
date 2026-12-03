@@ -15,6 +15,8 @@ import { assignedWithHints, runProxy } from "./commands/select.js";
 import { planPorts } from "./discover.js";
 import { proposeInit, writeInit } from "./init.js";
 import { setup } from "./commands/setup.js";
+import { envCommand, serviceEnv, worktreeVars } from "./commands/env.js";
+import { toDotenv } from "./env.js";
 import { VERSION } from "./version.js";
 
 const USAGE = `wts — switch which git worktree owns the repo's dev-server ports
@@ -25,6 +27,8 @@ Usage (run inside any worktree that has a wts.json):
                                  proxy mode: forward the fixed ports to this worktree
   wts proxy                      proxy mode: run the forwarder (wts watch also runs it)
   wts port [service]             proxy mode: the port this worktree runs a service on (and how to start it)
+  wts env [service] [--dotenv]   the env wts.json gives each service in this worktree
+  wts env <service> -- <cmd>     run a command with that service's env (proxy mode: start your server)
   wts stop [--force]             stop services owned by worktrees of this repo
   wts logs [service] [-n 50] [-f]
   wts lock [--note "..."] [--force]
@@ -46,7 +50,11 @@ Usage (run inside any worktree that has a wts.json):
 --force overrides a lock held by another worktree. Processes that cannot be attributed
 to a worktree of this repo are never killed.`;
 
-async function main(argv: string[]): Promise<void> {
+async function main(all: string[]): Promise<void> {
+  // `wts env <service> -- <cmd ...>`: everything after the first `--` is the command, untouched.
+  const dashes = all.indexOf("--");
+  const argv = dashes < 0 ? all : all.slice(0, dashes);
+  const rest = dashes < 0 ? undefined : all.slice(dashes + 1);
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
@@ -72,6 +80,7 @@ async function main(argv: string[]): Promise<void> {
       "dry-run": { type: "boolean", default: false },
       "no-mcp": { type: "boolean", default: false },
       "no-hook": { type: "boolean", default: false },
+      dotenv: { type: "boolean", default: false },
     },
   });
   const [command, arg] = positionals;
@@ -134,10 +143,17 @@ async function main(argv: string[]): Promise<void> {
         if (!assigned[arg]) throw new WtsError(`unknown service "${arg}" (or no free port left in its range)`, 2);
         console.log(String(assigned[arg].port)); // bare number, for scripts
       } else {
-        for (const [s, a] of Object.entries(assigned)) console.log(`${s}: ${a.port}  ->  ${a.startHint}`);
+        const vars = await worktreeVars(ctx);
+        for (const [s, a] of Object.entries(assigned)) {
+          console.log(`${s}: ${a.port}  ->  ${a.startHint}`);
+          const env = toDotenv(serviceEnv(ctx, s, vars));
+          for (const line of env ? env.split("\n") : []) console.log(`    ${line}`);
+        }
       }
       return;
     }
+    case "env":
+      return envCommand(loadContextWithConfig(cwd), arg, { dotenv: values.dotenv, run: rest });
     case "init": {
       if (values.mode !== "run" && values.mode !== "proxy") throw new WtsError("--mode run or --mode proxy is required (your choice: see README)", 2);
       const p = proposeInit(cwd, values.mode);

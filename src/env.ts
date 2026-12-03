@@ -1,0 +1,127 @@
+// Per-worktree values for templates in wts.json: `{worktree}`, `{self.port}`, `{<service>.port}`.
+// Templates are checked when wts.json is loaded (an unknown token is an error, never passed
+// through as text) and rendered when a worktree's values are known: its ports (the fixed ones in
+// run mode, the assigned ones in proxy mode). Pure: no I/O here.
+import path from "node:path";
+
+/** A piece of a parsed template: literal text or a `{token}`. */
+export type Part = string | { token: string };
+
+export const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Split a template into text and tokens. `{{` and `}}` stand for literal braces.
+ * Throws an Error with a short reason on an unclosed `{` or a stray `}`.
+ */
+export function parseTemplate(template: string): Part[] {
+  const parts: Part[] = [];
+  let text = "";
+  for (let i = 0; i < template.length; i++) {
+    const c = template[i];
+    if ((c === "{" || c === "}") && template[i + 1] === c) {
+      text += c;
+      i++;
+    } else if (c === "{") {
+      const end = template.indexOf("}", i + 1);
+      const inner = end < 0 ? null : template.slice(i + 1, end);
+      if (inner === null || inner.includes("{")) throw new Error(`unclosed "{" in "${template}" (write {{ for a literal brace)`);
+      if (text) parts.push(text);
+      text = "";
+      parts.push({ token: inner.trim() });
+      i = end;
+    } else if (c === "}") {
+      throw new Error(`stray "}" in "${template}" (write }} for a literal brace)`);
+    } else {
+      text += c;
+    }
+  }
+  if (text) parts.push(text);
+  return parts;
+}
+
+/** What a template may refer to. */
+export interface Scope {
+  services: string[];
+  /** Whether `{self.*}` is allowed (only inside a service's own settings). */
+  self: boolean;
+}
+
+/** Why `token` is not valid in `scope`, or null. */
+export function checkToken(token: string, scope: Scope): string | null {
+  if (token === "worktree") return null;
+  const dot = token.lastIndexOf(".");
+  if (dot <= 0) return `unknown token {${token}}; use {worktree}, {self.port} or {<service>.port}`;
+  const name = token.slice(0, dot);
+  const key = token.slice(dot + 1);
+  if (name === "self") {
+    if (!scope.self) return `{${token}}: {self.*} is only allowed in a service's env`;
+    return key === "port" ? null : `unknown token {${token}}; a service provides only {self.port}`;
+  }
+  if (scope.services.includes(name)) {
+    return key === "port" ? null : `unknown token {${token}}; a service provides only {${name}.port}`;
+  }
+  return `unknown token {${token}}: no service "${name}" in wts.json`;
+}
+
+/** Throws an Error naming every problem with `template` in `scope`. */
+export function checkTemplate(template: string, scope: Scope): void {
+  const problems = parseTemplate(template).flatMap((p) => (typeof p === "string" ? [] : [checkToken(p.token, scope)].filter((x): x is string => x !== null)));
+  if (problems.length > 0) throw new Error(problems.join("; "));
+}
+
+/** The values one worktree gives its templates. */
+export interface Vars {
+  /** Worktree root path; `{worktree}` is its folder name. */
+  worktree: string;
+  /** Service → port for this worktree (fixed ports in run mode, assigned ports in proxy mode). */
+  ports: Record<string, number>;
+  /** The service whose settings are rendered (`{self.*}`). */
+  self?: string;
+}
+
+/** Render a checked template. Throws an Error when a value is not known (e.g. no port assigned yet). */
+export function render(template: string, vars: Vars): string {
+  return parseTemplate(template)
+    .map((p) => (typeof p === "string" ? p : valueOf(p.token, vars)))
+    .join("");
+}
+
+function valueOf(token: string, vars: Vars): string {
+  if (token === "worktree") return path.basename(vars.worktree);
+  const dot = token.lastIndexOf(".");
+  const name = token.slice(0, dot) === "self" ? vars.self : token.slice(0, dot);
+  if (name === undefined) throw new Error(`{${token}} is only known inside a service's env`);
+  const port = vars.ports[name];
+  if (port === undefined) throw new Error(`{${token}}: no port for service "${name}" in this worktree (is its range full?)`);
+  return String(port);
+}
+
+/** Render a service's env map for one worktree. */
+export function renderEnv(env: Record<string, string> | undefined, vars: Vars): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, template] of Object.entries(env ?? {})) {
+    try {
+      out[key] = render(template, vars);
+    } catch (e) {
+      throw new Error(`env ${key}: ${(e as Error).message}`);
+    }
+  }
+  return out;
+}
+
+/** `KEY=value` lines in dotenv syntax; values that need it are double-quoted. */
+export function toDotenv(env: Record<string, string>): string {
+  return Object.entries(env)
+    .map(([k, v]) => `${k}=${/^[^\s"'#\\$`]*$/.test(v) ? v : JSON.stringify(v)}`)
+    .join("\n");
+}
+
+/** `base` with `extra` on top. Windows env names are case-insensitive: an override replaces `Path` with `PATH`. */
+export function mergeEnv(base: NodeJS.ProcessEnv, extra: Record<string, string>, win = process.platform === "win32"): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...base };
+  for (const [k, v] of Object.entries(extra)) {
+    if (win) for (const existing of Object.keys(out)) if (existing.toUpperCase() === k.toUpperCase()) delete out[existing];
+    out[k] = v;
+  }
+  return out;
+}

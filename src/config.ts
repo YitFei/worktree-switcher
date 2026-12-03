@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { WtsError } from "./errors.js";
+import { checkTemplate, ENV_NAME } from "./env.js";
 
 export const CONFIG_FILE = "wts.json";
 
@@ -25,6 +26,8 @@ export interface ServiceConfig {
   cmd: string;
   /** Proxy mode: where each worktree runs this service. */
   targets?: PortRange;
+  /** Environment variables for the service; values are templates (see env.ts). */
+  env?: Record<string, string>;
 }
 
 export interface Config {
@@ -70,7 +73,8 @@ export function parseConfig(text: string, source: string): Config {
   const ranges: [string, PortRange][] = [];
   for (const [name, svc] of Object.entries(obj.services as Record<string, unknown>)) {
     if (!isObject(svc)) fail(`services.${name} must be an object`);
-    const { dir = ".", port, cmd = "", targets } = svc as Record<string, unknown>;
+    if (name === "self" || name === "worktree") fail(`services.${name}: "${name}" is reserved for templates; rename the service`);
+    const { dir = ".", port, cmd = "", targets, env } = svc as Record<string, unknown>;
     if (typeof dir !== "string") fail(`services.${name}.dir must be a string`);
     if (!isPort(port)) fail(`services.${name}.port must be an integer 1-65535`);
     if (ports.has(port as number)) fail(`port ${port} is used by more than one service`);
@@ -88,12 +92,29 @@ export function parseConfig(text: string, source: string): Config {
       }
       ranges.push([name, range]);
     }
-    services[name] = { dir: dir as string, port: port as number, cmd: cmd as string, ...(range ? { targets: range } : {}) };
+    const envMap = env === undefined ? undefined : parseEnvMap(env) ?? fail(`services.${name}.env must be an object of NAME: "value" strings`);
+    services[name] = { dir: dir as string, port: port as number, cmd: cmd as string, ...(range ? { targets: range } : {}), ...(envMap ? { env: envMap } : {}) };
+  }
+  const scope = { services: Object.keys(services), self: true };
+  for (const [name, svc] of Object.entries(services)) {
+    for (const [key, template] of Object.entries(svc.env ?? {})) {
+      try {
+        checkTemplate(template, scope);
+      } catch (e) {
+        fail(`services.${name}.env.${key}: ${(e as Error).message}`);
+      }
+    }
   }
   for (const [name, r] of ranges) {
     for (const p of ports) if (inRange(p, r)) fail(`services.${name}.targets contains the fixed port ${p} of another service`);
   }
   return { mode: mode as Mode, readyTimeoutSec: readyTimeoutSec as number, services };
+}
+
+function parseEnvMap(v: unknown): Record<string, string> | null {
+  if (!isObject(v)) return null;
+  for (const [k, val] of Object.entries(v)) if (!ENV_NAME.test(k) || typeof val !== "string") return null;
+  return { ...(v as Record<string, string>) };
 }
 
 function parseRange(v: unknown): PortRange | null {
