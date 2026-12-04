@@ -9,7 +9,7 @@ import { WtsError } from "../src/errors.js";
 import { Store } from "../src/state.js";
 import { liveSharer, parseValueLine, parseValues, pruneTargets, readResourceMap, recordsOf, type ResourceMap } from "../src/resources.js";
 import { ensureResources, prune, removeWorktree } from "../src/commands/resources.js";
-import { serviceEnv, worktreeVars } from "../src/commands/env.js";
+import { envCommand, serviceEnv, worktreeVars } from "../src/commands/env.js";
 import type { CtxWithConfig } from "../src/context.js";
 
 // A resource script like a project's own: a folder per worktree under <root>/made, path=<folder>
@@ -97,6 +97,24 @@ test("wts.json resources: create may use {worktree}, drop also its own values; e
   for (const [text, re] of bad) {
     assert.throws(() => parseConfig(text, "wts.json"), (e: unknown) => e instanceof WtsError && re.test(e.message), text);
   }
+});
+
+test("the first wts env --dotenv of a worktree prints only the dotenv lines on stdout (create's progress goes to stderr)", async () => {
+  const { a, ctx } = setup();
+  const out: string[] = [];
+  const err: string[] = [];
+  const saved = { log: console.log, error: console.error };
+  console.log = (m: string) => out.push(m);
+  console.error = (m: string) => err.push(m);
+  try {
+    await envCommand(ctx(a), "web", { dotenv: true });
+  } finally {
+    Object.assign(console, saved);
+  }
+  assert.ok(err.some((l) => /^creating box for wt-a/.test(l)), err.join(" | "));
+  const lines = out.join("\n").split("\n");
+  assert.ok(lines.every((l) => /^[A-Z_]+=/.test(l)), lines.join(" | "));
+  assert.ok(lines.includes("TOKEN=abc"));
 });
 
 test("create runs once per worktree, before the services; its values reach the env", async () => {

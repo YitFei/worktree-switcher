@@ -48,7 +48,7 @@ export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string
       const cmd = render(res.create, { worktree: ctx.current, ports: {} });
       const cwd = path.join(ctx.current, res.dir);
       if (!fs.existsSync(cwd)) throw new WtsError(`resources.${name}.dir does not exist: ${cwd}`);
-      console.log(`creating ${name} for ${path.basename(ctx.current)}: ${cmd}`);
+      console.error(`creating ${name} for ${path.basename(ctx.current)}: ${cmd}`);
       const r = await runCommand(name, cmd, cwd, res.timeoutSec);
       if (r.error) {
         throw new WtsError(`resources.${name}.create failed (${r.error}): ${cmd}\nNothing was started. Fix the command or what it needs, then try again.`);
@@ -58,7 +58,7 @@ export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string
       map[key] = { ...(map[key] ?? {}), [name]: record };
       writeResourceMap(ctx.store.dir, map); // at once: a later failure must not forget this one
       const keys = Object.keys(r.values);
-      console.log(`created ${name}${keys.length ? ` (values: ${keys.join(", ")})` : " (it printed no NAME=value lines)"}`);
+      console.error(`created ${name}${keys.length ? ` (values: ${keys.join(", ")})` : " (it printed no NAME=value lines)"}`);
     }
     return valuesOf(map);
   });
@@ -315,6 +315,8 @@ export interface CommandResult {
 /**
  * Run a resource command through the shell. Output is shown as it comes, prefixed with the
  * resource name; NAME=value lines are kept as values and shown by name only (they may be secrets).
+ * Progress goes to stderr (as does `ensureResources`'), so the first `wts env <service> --dotenv >
+ * .env` or `wts port <service>` of a worktree, which runs `create`, still prints only its answer.
  */
 export function runCommand(name: string, cmd: string, cwd: string, timeoutSec: number): Promise<CommandResult> {
   return new Promise((resolve) => {
@@ -339,7 +341,7 @@ export function runCommand(name: string, cmd: string, cwd: string, timeoutSec: n
     lines(child.stdout!, (l) => {
       const v = parseValueLine(l);
       if (v) values[v.name] = v.value;
-      else if (l.trim()) console.log(`  ${name}| ${l}`);
+      else if (l.trim()) console.error(`  ${name}| ${l}`);
     });
     lines(child.stderr!, (l) => l.trim() && console.error(`  ${name}| ${l}`));
     child.on("error", (e) => {
@@ -376,7 +378,7 @@ async function withLock<T>(storeDir: string, fn: () => Promise<T>): Promise<T> {
         continue;
       }
       if (Date.now() > deadline) throw new WtsError(`another wts (pid ${holder}) is still creating or dropping resources; try again later`);
-      if (!told) console.log(`waiting for another wts (pid ${holder}) that is creating or dropping resources`);
+      if (!told) console.error(`waiting for another wts (pid ${holder}) that is creating or dropping resources`);
       told = true;
       await sleep(300);
     }
