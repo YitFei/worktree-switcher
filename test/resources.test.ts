@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,7 @@ import { test } from "node:test";
 import { parseConfig } from "../src/config.js";
 import { WtsError } from "../src/errors.js";
 import { Store } from "../src/state.js";
-import { parseValueLine, parseValues, pruneTargets, readResourceMap, recordsOf, type ResourceMap } from "../src/resources.js";
+import { liveSharer, parseValueLine, parseValues, pruneTargets, readResourceMap, recordsOf, type ResourceMap } from "../src/resources.js";
 import { ensureResources, prune, removeWorktree } from "../src/commands/resources.js";
 import { serviceEnv, worktreeVars } from "../src/commands/env.js";
 import type { CtxWithConfig } from "../src/context.js";
@@ -180,4 +181,78 @@ test("prune targets: vanished worktrees and drops left by remove", () => {
     { worktree: "C:\\wt\\gone", resources: ["db", "files"], vanished: true },
   ]);
   assert.deepEqual(pruneTargets({}, []), []);
+});
+
+test("live sharer: same values or same drop command in another live worktree", () => {
+  const rec = (values: Record<string, string>) => ({ values, dir: ".", drop: "drop {worktree}", createdAt: "t" });
+  const map: ResourceMap = {
+    "C:/old/wt-c": { db: rec({ url: "db_wt-c" }), box: rec({}) },
+    "C:/new/wt-c": { db: rec({ url: "db_wt-c" }), box: rec({}) },
+    "C:/x/other": { db: rec({ url: "db_other" }), box: rec({}) },
+  };
+  const dropOf = (wt: string) => `drop ${path.win32.basename(wt)}`;
+  assert.equal(liveSharer(map, "C:/old/wt-c", "db", ["C:/new/wt-c", "C:/x/other"], dropOf), "C:/new/wt-c"); // same values
+  assert.equal(liveSharer(map, "C:/old/wt-c", "box", ["c:\\new\\wt-c"], dropOf), "c:\\new\\wt-c"); // no values, same drop command
+  assert.equal(liveSharer(map, "C:/old/wt-c", "db", ["C:/x/other"], dropOf), null);
+  assert.equal(liveSharer(map, "C:/old/wt-c", "db", ["C:/old/wt-c"], dropOf), null, "itself does not count");
+});
+
+test("prune does not drop a resource that a live worktree with the same folder name uses", async () => {
+  const { root, ctx } = setup();
+  // wt-c at one path, deleted outside wts; a new wt-c at another path gets the same folder (made/wt-c).
+  const oldC = path.join(root, "old", "wt-c");
+  const newC = path.join(root, "new", "wt-c");
+  for (const wt of [oldC, newC]) {
+    fs.mkdirSync(wt, { recursive: true });
+    fs.writeFileSync(path.join(wt, "res.cjs"), SCRIPT.replace('path.resolve(__dirname, "..")', `${JSON.stringify(root)}`));
+  }
+  await quiet(() => ensureResources(ctx(oldC, [oldC, newC])));
+  fs.rmSync(oldC, { recursive: true, force: true });
+  await quiet(() => ensureResources(ctx(newC, [newC])));
+  assert.equal(recordsOf(readResourceMap(ctx(newC).store.dir), oldC).box.values.path, recordsOf(readResourceMap(ctx(newC).store.dir), newC).box.values.path);
+
+  const warnings: string[] = [];
+  const saved = { log: console.log, error: console.error };
+  console.log = () => {};
+  console.error = (m: string) => warnings.push(m);
+  try {
+    await prune(ctx(newC, [newC]), { dryRun: false });
+  } finally {
+    Object.assign(console, saved);
+  }
+  assert.ok(fs.existsSync(path.join(root, "made", "wt-c")), "the live worktree keeps its folder");
+  assert.deepEqual(Object.keys(readResourceMap(ctx(newC).store.dir)), [newC], "the vanished worktree's record is forgotten");
+  assert.ok(warnings.some((w) => /not dropping box of wt-c: the live worktree .*new.wt-c uses the same box/.test(w)), warnings.join(" | "));
+});
+
+test("remove --delete-worktree refuses a worktree with changes before stopping or dropping anything", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wts-res-git-"));
+  const main = path.join(root, "main");
+  const wtD = path.join(root, "wt-d");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=dev", "-c", "user.email=dev@example.com", ...args], { cwd, stdio: "pipe" });
+  fs.mkdirSync(main);
+  git(main, "init", "-q");
+  fs.writeFileSync(path.join(main, "res.cjs"), SCRIPT);
+  git(main, "add", "res.cjs");
+  git(main, "commit", "-q", "-m", "init");
+  git(main, "worktree", "add", "-q", wtD);
+  const store = new Store(path.join(root, "store"));
+  const config = parseConfig(JSON.stringify(CONFIG), "wts.json");
+  const ctx = (current: string): CtxWithConfig => ({ current, worktrees: [main, wtD], store, config });
+
+  await quiet(() => ensureResources(ctx(wtD)));
+  fs.writeFileSync(path.join(wtD, "notes.txt"), "work in progress"); // untracked: git would refuse
+
+  await assert.rejects(
+    quiet(() => removeWorktree(ctx(main), "wt-d", { force: false, deleteWorktree: true })),
+    (e: unknown) => e instanceof WtsError && e.exitCode === 2 && /1 changed or untracked file\(s\).*nothing was stopped or dropped/s.test(e.message) && /notes\.txt/.test(e.message),
+  );
+  assert.ok(fs.existsSync(path.join(root, "made", "wt-d")), "the resource is not dropped");
+  assert.ok(recordsOf(readResourceMap(store.dir), wtD).box, "and still recorded");
+
+  fs.rmSync(path.join(wtD, "notes.txt"));
+  await quiet(() => removeWorktree(ctx(main), "wt-d", { force: false, deleteWorktree: true }));
+  assert.ok(!fs.existsSync(path.join(root, "made", "wt-d")), "dropped once git can delete the worktree");
+  assert.ok(!fs.existsSync(wtD), "the git worktree is deleted");
+  assert.deepEqual(readResourceMap(store.dir), {});
 });

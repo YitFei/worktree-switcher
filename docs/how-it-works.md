@@ -165,7 +165,12 @@ wts runs the project's own `create` and `drop` commands; it never knows what a r
 - **`wts remove`** stops the worktree's services (run mode: the owned process trees; proxy mode:
   the servers discovered for it, and its selection), drops its resources, deletes its `ports.json`
   entry, and with `--delete-worktree` runs `git worktree remove` (refused for the main checkout
-  and for the worktree you are in).
+  and for the worktree you are in). Without `--force` it first runs `git status --porcelain` in
+  the worktree and refuses (exit 2) when there are changes, before stopping or dropping anything.
+- **Shared resources.** Before each drop, `liveSharer` (pure) looks for another live worktree
+  whose record of the same resource has the same values or renders the same `drop` command. If
+  one does, the drop is skipped with a warning and the record is only forgotten for this path,
+  since records are keyed by path while names usually come from `{worktree}`, the folder name.
 - **`wts prune`** (`pruneTargets`, pure) drops every record of a worktree that `git worktree
   list` no longer shows, retries `removing` records, and deletes `ports.json` entries of
   worktrees that are gone.

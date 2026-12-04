@@ -79,6 +79,45 @@ export interface PruneTarget {
 }
 
 /**
+ * A live worktree, other than `worktree`, that uses the same resource `name`: its record has the
+ * same values (when there are any) or the same drop command (`dropOf`). Records are keyed by
+ * path, but a project usually names the resource after `{worktree}` (the folder name), so a
+ * worktree deleted outside wts and a new one with the same folder name can end up sharing it.
+ * Dropping it then would destroy the live worktree's data. Returns that worktree, or null.
+ */
+export function liveSharer(
+  map: ResourceMap,
+  worktree: string,
+  name: string,
+  live: string[],
+  dropOf: (worktree: string, rec: ResourceRecord) => string,
+): string | null {
+  const rec = recordsOf(map, worktree)[name];
+  if (!rec) return null;
+  const sameValues = (a: Record<string, string>, b: Record<string, string>) =>
+    Object.keys(a).length > 0 && Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([k, v]) => b[k] === v);
+  const mine = (() => {
+    try {
+      return dropOf(worktree, rec);
+    } catch {
+      return null;
+    }
+  })();
+  for (const other of live) {
+    if (normPath(other) === normPath(worktree)) continue;
+    const theirs = recordsOf(map, other)[name];
+    if (!theirs || theirs.removing) continue;
+    if (sameValues(rec.values, theirs.values)) return other;
+    try {
+      if (mine !== null && dropOf(other, theirs) === mine) return other;
+    } catch {
+      // a drop that cannot be rendered is not the same command
+    }
+  }
+  return null;
+}
+
+/**
  * What `wts prune` must drop: every resource of a worktree that no longer exists, and every
  * resource whose drop failed during `wts remove` (marked `removing`).
  */

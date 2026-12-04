@@ -16,9 +16,11 @@ All notable changes are listed here. The format follows
 - Per-worktree resources: wts.json takes an optional `resources` map, each with a `create` and a
   `drop` command (templates). `create` runs once per worktree before its services first start;
   the `NAME=value` lines it prints become `{<resource>.NAME}` in the env. A failed `create` stops
-  the start; a failed `drop` is kept for `wts prune`.
+  the start; a failed `drop` is kept for `wts prune`. A resource another live worktree uses too
+  (same values or same drop command) is never dropped.
 - `wts remove [worktree] [--delete-worktree]`: stop a worktree's services, drop its resources and
-  forget its ports (and optionally delete the git worktree).
+  forget its ports (and optionally delete the git worktree, refusing one with changes before
+  anything is dropped).
 - `wts prune [--dry-run]`: drop the resources of worktrees that no longer exist, retry failed drops,
   forget their ports.
 

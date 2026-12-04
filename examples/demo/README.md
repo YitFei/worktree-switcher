@@ -10,7 +10,7 @@ dependencies:
 
 and one per-worktree resource, `scratch` (`resource.cjs`): a folder of its own for each worktree
 (under your temp folder, `wts-demo-scratch/<worktree>`), standing in for a database. wts runs
-`node resource.cjs create {worktree}` before the worktree's servers first start; the script makes
+`node resource.cjs create "{worktree}"` before the worktree's servers first start; the script makes
 the folder and prints `path=<folder>`, which the api gets as `DATA_DIR` (`{scratch.path}`) and
 writes a line to on every request. `node resource.cjs drop "{scratch.path}"` deletes it.
 
@@ -47,7 +47,7 @@ Replace the root `wts.json` in each worktree with:
 {
   "mode": "proxy",
   "resources": {
-    "scratch": { "dir": "examples/demo", "create": "node resource.cjs create {worktree}",
+    "scratch": { "dir": "examples/demo", "create": "node resource.cjs create \"{worktree}\"",
                  "drop": "node resource.cjs drop \"{scratch.path}\"" }
   },
   "services": {

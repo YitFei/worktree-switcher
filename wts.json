@@ -3,7 +3,7 @@
   "resources": {
     "scratch": {
       "dir": "examples/demo",
-      "create": "node resource.cjs create {worktree}",
+      "create": "node resource.cjs create \"{worktree}\"",
       "drop": "node resource.cjs drop \"{scratch.path}\""
     }
   },

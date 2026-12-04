@@ -342,7 +342,7 @@ decides **when** your commands run and hands their output to the env; your own s
 "resources": {
   "db": {
     "dir": "scripts",
-    "create": "node make-db.js {worktree}",
+    "create": "node make-db.js \"{worktree}\"",
     "drop": "node drop-db.js \"{db.name}\""
   }
 },
@@ -354,12 +354,14 @@ decides **when** your commands run and hands their output to the env; your own s
 
 - **`create`** runs once per worktree, before its services first start: on `wts switch` /
   `wts restart` in run mode, on `wts env` / `wts port` (and so on the start hint) in proxy mode,
-  and from the MCP tools. It may use `{worktree}`.
+  and from the MCP tools. There is no separate setup step: the first of these calls creates them.
+  It may use `{worktree}`; values go into a shell command as they are, so quote them (`"{worktree}"`).
 - **What `create` returns:** it exits 0, and every line it prints to stdout of the form
   `NAME=value` (letters, digits and `_` before the `=`) is a value, usable as
   `{<resource>.NAME}` in any service's env and in this resource's `drop`. Other lines are just
   output. A name printed twice keeps its last value. The values are kept per worktree in the repo's
-  git folder (`.git/wts/resources.json`) and are not shown in logs, only their names.
+  git folder (`.git/wts/resources.json`), **in plain text**: a connection string with a password
+  is stored there as printed. They are not shown in logs, only their names.
 - **A failed `create`** (non-zero exit, or longer than `timeoutSec`) stops the start: nothing is
   started and nothing is recorded, so the next start tries again.
 - **`drop`** runs on `wts remove` and `wts prune`, with `{worktree}` and this resource's own
@@ -368,12 +370,20 @@ decides **when** your commands run and hands their output to the env; your own s
 - Resources are created in wts.json order and dropped in reverse.
 - Changing a resource's `create` in wts.json does not re-create existing ones: `wts remove`
   the worktree first.
+- Records are kept per worktree **path**, but `{worktree}` is only the folder name. A worktree
+  deleted outside wts and a new one with the same folder name elsewhere would get the same
+  resource from a `create` that reuses what exists. `wts remove` and `wts prune` never drop a
+  resource that another live worktree has with the same values (or the same `drop` command):
+  they warn and only forget it for the old path. If two worktrees with the same folder name must
+  not share, put more than `{worktree}` into the name (e.g. a value from the path).
 
 ### Removing a worktree
 
 - `wts remove [worktree]` — done with a worktree (the current one, or another by folder name or
   path): stops its services, runs `drop` for its resources, and forgets its assigned ports and
-  selection. The git worktree itself stays; `--delete-worktree` also runs `git worktree remove`.
+  selection. The git worktree itself stays; `--delete-worktree` also runs `git worktree remove`,
+  and first checks that git can: a worktree with changed or untracked files is refused before
+  anything is stopped or dropped (unless `--force`).
 - `wts prune [--dry-run]` — for worktrees deleted without `wts remove` (e.g. from your editor or
   with `git worktree remove`): runs their `drop` from the current worktree's copy of the scripts,
   retries drops that failed before, and forgets ports of worktrees that are gone.

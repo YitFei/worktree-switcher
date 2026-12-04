@@ -12,6 +12,7 @@ import { discover } from "../discover.js";
 import { readPortMap, writePortMap } from "../ports.js";
 import {
   keyOf,
+  liveSharer,
   parseValueLine,
   pruneTargets,
   readResourceMap,
@@ -85,23 +86,40 @@ export function resourceSummary(ctx: CtxWithConfig): string | null {
 export interface DropResult {
   dropped: string[];
   failed: { name: string; reason: string }[];
+  /** Not dropped because a live worktree uses the same resource; forgotten for this worktree. */
+  skipped: { name: string; sharedWith: string }[];
 }
 
 /**
  * Drop `names` of `worktree` (reverse creation order) and forget each one that dropped. A failed
  * drop stays recorded, marked for `wts prune`. The current wts.json's `drop` is used when it still
  * has the resource, else the one recorded at create time. Runs in the resource's `dir` of that
- * worktree, or of the current one when the worktree is gone.
+ * worktree, or of the current one when the worktree is gone. A resource that another live
+ * worktree uses too (same values or same drop command, see `liveSharer`) is not dropped: it is
+ * forgotten for this worktree, with a warning.
  */
 export async function dropResources(ctx: CtxWithConfig, worktree: string, names: string[]): Promise<DropResult> {
   return withLock(ctx.store.dir, async () => {
     const map = readResourceMap(ctx.store.dir);
     const key = keyOf(map, worktree);
     const recs = map[key] ?? {};
-    const result: DropResult = { dropped: [], failed: [] };
+    const result: DropResult = { dropped: [], failed: [], skipped: [] };
+    const dropOf = (name: string) => (wt: string, rec: ResourceRecord) =>
+      render(ctx.config.resources[name]?.drop ?? rec.drop, { worktree: wt, ports: {}, resources: { [name]: rec.values } });
     for (const name of Object.keys(recs).filter((n) => names.includes(n)).reverse()) {
       const rec = recs[name];
       const res = ctx.config.resources[name];
+      const sharer = liveSharer(map, worktree, name, ctx.worktrees, dropOf(name));
+      if (sharer) {
+        delete recs[name];
+        map[key] = recs;
+        writeResourceMap(ctx.store.dir, map);
+        result.skipped.push({ name, sharedWith: sharer });
+        console.error(
+          `warning: not dropping ${name} of ${path.basename(worktree)}: the live worktree ${sharer} uses the same ${name} (same values or the same drop command). Forgot it for ${worktree}. Give each worktree its own name, e.g. more than {worktree}, if they should not share it.`,
+        );
+        continue;
+      }
       const dir = res?.dir ?? rec.dir;
       const cwd = [path.join(worktree, dir), path.join(ctx.current, dir)].find((d) => fs.existsSync(d)) ?? ctx.current;
       let reason: string | null;
@@ -151,12 +169,24 @@ export async function removeWorktree(ctx: CtxWithConfig, target: string | undefi
     if (!opts.force && !samePath(wt, ctx.current)) throw new WtsError(`${path.basename(wt)} holds the lock since ${lock.time}; use --force to remove it anyway`, 2);
     ctx.store.clearLock();
   }
+  // git refuses to delete a worktree with changes; find out before stopping or dropping anything,
+  // so a refusal does not leave a worktree whose data is already gone.
+  if (opts.deleteWorktree && !opts.force) {
+    const changes = worktreeChanges(wt);
+    if (changes.length > 0) {
+      const shown = changes.slice(0, 5).map((l) => `  ${l}`).join("\n");
+      throw new WtsError(
+        `${path.basename(wt)} has ${changes.length} changed or untracked file(s); git would not delete it, so nothing was stopped or dropped:\n${shown}${changes.length > 5 ? "\n  ..." : ""}\nCommit or discard them, or use --force to delete the worktree with its changes.`,
+        2,
+      );
+    }
+  }
   console.log(`removing ${label(wt, ctx.current)}`);
 
   await stopServices(ctx, wt);
 
   const names = Object.keys(recordsOf(readResourceMap(ctx.store.dir), wt));
-  const result = names.length > 0 ? await dropResources(ctx, wt, names) : { dropped: [], failed: [] };
+  const result: DropResult = names.length > 0 ? await dropResources(ctx, wt, names) : { dropped: [], failed: [], skipped: [] };
 
   const portMap = readPortMap(ctx.store.dir);
   const portKey = Object.keys(portMap).find((k) => samePath(k, wt));
@@ -179,7 +209,11 @@ export async function removeWorktree(ctx: CtxWithConfig, target: string | undefi
   if (result.failed.length > 0) {
     throw new WtsError(`${result.failed.map((f) => f.name).join(", ")} could not be dropped; it stays recorded and \`wts prune\` tries again`);
   }
-  console.log(`removed ${path.basename(wt)}${names.length ? ` (dropped ${result.dropped.join(", ")})` : ""}`);
+  const notes = [
+    ...(result.dropped.length ? [`dropped ${result.dropped.join(", ")}`] : []),
+    ...(result.skipped.length ? [`kept ${result.skipped.map((s) => s.name).join(", ")}: used by another worktree`] : []),
+  ];
+  console.log(`removed ${path.basename(wt)}${notes.length ? ` (${notes.join("; ")})` : ""}`);
 }
 
 /** Stop what runs from `wt`: in run mode the servers wts started; in proxy mode the servers found there. */
@@ -208,6 +242,17 @@ async function stopServices(ctx: CtxWithConfig, wt: string): Promise<void> {
   for (const s of statuses) console.log(`stopping ${s.service} :${s.port} (pid ${s.pid})`);
   await stopOwned(ctx, statuses, snap.procs, owner);
   console.log("stopped");
+}
+
+/** `git status --porcelain` lines of `wt`: what keeps `git worktree remove` (without --force) from deleting it. */
+function worktreeChanges(wt: string): string[] {
+  try {
+    const out = execFileSync("git", ["-C", wt, "status", "--porcelain"], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+    return out.split(/\r?\n/).filter((l) => l.trim() !== "");
+  } catch (e) {
+    const msg = String((e as { stderr?: string }).stderr ?? (e as Error).message).trim();
+    throw new WtsError(`cannot check ${wt} for changes (git status failed: ${msg}); nothing was stopped or dropped`);
+  }
 }
 
 /** A worktree of this repo by path or folder name; the current one when not given. */
