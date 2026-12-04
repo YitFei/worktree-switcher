@@ -82,19 +82,34 @@ export function assignPorts(
   return { map: next, mine, changed };
 }
 
-/** How to start a service on its assigned port, by framework. */
-export function startHint(framework: string | undefined, dir: string, port: number): string {
+export interface HintOptions {
+  /**
+   * The service's `cmd` from wts.json (proxy mode): used as-is only together with `envService`,
+   * where the env can give it the assigned port (`{self.port}`). Without an env a plain `cmd` would
+   * not know the assigned port, so the framework hint (which names the port) is used instead.
+   */
+  cmd?: string;
+  /** Set when the service has an `env` in wts.json: the command then runs through `wts env <service> --`. */
+  envService?: string;
+}
+
+/** How to start a service on its assigned port: its own `cmd` (when it has an env), or a command by framework. */
+export function startHint(framework: string | undefined, dir: string, port: number, opts: HintOptions = {}): string {
   const cd = dir === "." ? "" : `cd ${dir} && `;
+  const withEnv = (cmd: string) => (opts.envService ? `wts env ${opts.envService} -- ${cmd}` : cmd);
+  if (opts.envService && opts.cmd?.trim()) return `${cd}${withEnv(opts.cmd.trim())}`;
   switch (framework) {
     case "vite":
-      return `${cd}npm run dev -- --port ${port} --strictPort`;
+      return `${cd}${withEnv(`npm run dev -- --port ${port} --strictPort`)}`;
     case "next":
-      return `${cd}npm run dev -- -p ${port}`;
+      return `${cd}${withEnv(`npm run dev -- -p ${port}`)}`;
     case "cra":
-      return `${cd}set PORT=${port}&& npm start`;
+      return `${cd}set PORT=${port}&& ${withEnv("npm start")}`;
     case "dotnet":
-      return `${cd}dotnet run --urls http://localhost:${port}`;
+      return `${cd}${withEnv(`dotnet run --urls http://localhost:${port}`)}`;
     default:
-      return `${cd}start the server on port ${port} (e.g. npm run dev -- --port ${port})`;
+      return opts.envService
+        ? `${cd}start the server on port ${port} with its env: wts env ${opts.envService} -- <your start command>`
+        : `${cd}start the server on port ${port} (e.g. npm run dev -- --port ${port})`;
   }
 }

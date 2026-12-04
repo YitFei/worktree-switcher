@@ -152,11 +152,19 @@ The repo's own `wts.json` runs them (run mode):
 {
   "readyTimeoutSec": 30,
   "services": {
-    "api": { "dir": "examples/demo", "port": 4241, "cmd": "node api.cjs" },
-    "web": { "dir": "examples/demo", "port": 4173, "cmd": "node web.cjs" }
+    "api": { "dir": "examples/demo", "port": 4241, "cmd": "node api.cjs", "env": { "PORT": "{self.port}" } },
+    "web": {
+      "dir": "examples/demo",
+      "port": 4173,
+      "cmd": "node web.cjs",
+      "env": { "PORT": "{self.port}", "API_URL": "http://localhost:{api.port}/" }
+    }
   }
 }
 ```
+
+`env` gives each server values for its worktree: here its port and the address of its own API (see
+[Per-worktree env](#per-worktree-env)).
 
 Try it (in a clone of this repository):
 
@@ -238,6 +246,10 @@ In proxy mode, the frontend's own API proxy keeps pointing at the fixed API port
 Vite's `/api → localhost:3000`). The wts proxy forwards that port to the *same* worktree, so
 frontend and backend always stay paired. No app code changes.
 
+To **test several worktrees at the same time** (each frontend talking to its own backend, not to the
+selected one), give the frontend its backend's address through [`env`](#per-worktree-env), e.g.
+`"API_URL": "http://localhost:{api.port}"`: each worktree then gets its own assigned API port.
+
 ## wts.json
 
 `wts.json` goes at the root of the repository. Commit it, so every worktree has it.
@@ -272,8 +284,9 @@ frontend and backend always stay paired. No app code changes.
 | `readyTimeoutSec` | run mode: how long to wait for the ports to listen (default 120) | no |
 | `services.<name>.dir` | folder to run in, relative to the worktree root (default `.`) | no |
 | `services.<name>.port` | the fixed port the browser or app uses | yes |
-| `services.<name>.cmd` | run mode: the start command, run as-is in `dir` | run mode |
+| `services.<name>.cmd` | run mode: the start command, run as-is in `dir`. Proxy mode: optional; with an `env` (which gives it `{self.port}`) the start hint runs it | run mode |
 | `services.<name>.targets` | proxy mode: the port range where each worktree runs this service | proxy mode |
+| `services.<name>.env` | environment variables for the service, `{ "NAME": "template" }` ([Per-worktree env](#per-worktree-env)) | no |
 
 Tips:
 
@@ -285,6 +298,36 @@ Tips:
 In proxy mode each worktree gets a stable **assigned port** per service, inside `targets`.
 `wts port` shows that port and the command to start the service on it.
 
+### Per-worktree env
+
+Each service can have an `env` map. Its values are templates that wts fills in for the worktree:
+
+| token | value |
+|---|---|
+| `{worktree}` | the worktree's folder name, e.g. `MyApp-feature` |
+| `{self.port}` | this service's port in this worktree |
+| `{<service>.port}` | another service's port in this worktree, e.g. `{api.port}` |
+
+Ports are the fixed ports in run mode and the worktree's **assigned** ports in proxy mode, so in
+proxy mode two worktrees get different values and can run (and be tested) at the same time:
+
+```json
+"web": {
+  "dir": "frontend", "port": 5173, "targets": "5174-5199",
+  "env": { "API_URL": "http://localhost:{api.port}", "PORT": "{self.port}" }
+}
+```
+
+- **Run mode:** wts sets the env when it starts the service. The log shows the variable names, not
+  the values.
+- **Proxy mode:** start the server through `wts env <service> -- <command>`, which runs the command
+  with the env added. The start hint from `wts port` / `wts switch` already does this
+  (`cd frontend && wts env web -- npm run dev -- --port 5175 --strictPort`). `wts env` prints the
+  values; `wts env web --dotenv > .env.local` writes them for tools that read a file.
+- A token that does not exist (`{db.url}`, `{api.url}`, a typo) is an error when wts.json is
+  loaded, not silently left in the value. `{{` and `}}` are literal braces.
+- The service names `self` and `worktree` are reserved.
+
 ## Commands
 
 | command | what it does |
@@ -295,7 +338,9 @@ In proxy mode each worktree gets a stable **assigned port** per service, inside 
 | `wts stop [--force]` | Run mode: stops the repo's services. Proxy mode: clears the selection; your servers keep running. |
 | `wts logs [service] [-n 50] [-f]` | Run mode: shows service logs (`-f` to follow). |
 | `wts lock [--note "..."]` / `wts unlock` | Blocks other worktrees (and agents) from switching or stopping. |
-| `wts port [service]` | Proxy mode: this worktree's assigned port(s) and start command. With a service name it prints just the number. |
+| `wts port [service]` | Proxy mode: this worktree's assigned port(s), start command and env. With a service name it prints just the number. |
+| `wts env [service] [--dotenv]` | The env wts.json gives each service in this worktree; with `--dotenv`, only the `NAME=value` lines of one service. |
+| `wts env <service> -- <command>` | Runs a command (through the shell) with that service's env added and exits with its exit code. Each argument reaches the program unchanged (`wts env api -- node -e "console.log(1)"`); a single quoted argument is run as a whole command line. |
 | `wts watch [--auto\|--manual] [--delay 3] [--no-orca] [--ui float\|tray\|none]` | Shows the floating button, runs the proxy, and optionally auto-switches. |
 | `wts proxy` | Proxy mode: runs only the forwarder, without the button. |
 | `wts focus [path]` | Tells a running `wts watch` which worktree you are on (for editor integrations). |
@@ -361,7 +406,7 @@ After `wts setup`, every new Claude Code session has the `worktree-switcher` MCP
 | `wts_restart` | Run mode: restarts the agent's servers, instead of the agent killing and restarting them by hand. |
 | `wts_stop` | Run mode: stops the servers. Proxy mode: clears the selection. |
 | `wts_logs` | The last lines of the service logs. |
-| `wts_port` | Proxy mode: the agent's assigned ports and start commands. |
+| `wts_port` | Proxy mode: the agent's assigned ports, start commands and env. Run mode: the env wts gives each service. |
 | `wts_init` | Detects the dev servers and proposes or writes a wts.json. The agent must ask you run or proxy first. |
 
 The server's instructions tell agents to:

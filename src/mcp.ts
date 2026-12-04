@@ -20,6 +20,7 @@ import { listWorktrees } from "./git.js";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { proposeInit, writeInit } from "./init.js";
+import { allEnv, worktreeVars } from "./commands/env.js";
 
 export const INSTRUCTIONS = `wts manages the dev servers of repos that have a wts.json: the ports are fixed and only one
 worktree of a repo runs them at a time. In such a repo:
@@ -44,7 +45,9 @@ Proxy mode (wts_status / wts_port say "mode: proxy"): here you DO start your wor
 - The fixed ports (e.g. 5173) are held by the wts proxy. That is expected: do not treat them as taken by someone
   else, do not pick another port by trial and error, do not write temporary configs to move them.
 - Your worktree has an assigned port per service: call wts_port (or wts_status) and start each server with the
-  startHint it gives (e.g. npm run dev -- --port 5175 --strictPort), from your worktree.
+  startHint it gives (e.g. npm run dev -- --port 5175 --strictPort), from your worktree. When a service has an env in
+  wts.json, the startHint runs it through \`wts env <service> -- <command>\`, which gives it this worktree's values (its own
+  ports, e.g. the URL of its own API); keep that prefix. To run tests against your worktree, read the values from wts_port.
 - Then call wts_switch: it points the fixed ports at your worktree, stops nothing, and reports services that are
   not running yet. The user opens the usual URL (the fixed port).
 - Never change the app's own proxy or URL settings (e.g. Vite's /api target, .env API URLs) to point at your assigned
@@ -188,18 +191,21 @@ export function createServer(cwd = process.cwd()): McpServer {
     "wts_port",
     {
       description:
-        "Proxy mode: the port your worktree must run each service on, and the command to start it there. The fixed ports are held by the wts proxy on purpose; use these ports instead.",
+        "Proxy mode: the port your worktree must run each service on, the command to start it there, and its env from wts.json (e.g. the URL of this worktree's own API). The fixed ports are held by the wts proxy on purpose; use these ports instead. Run mode: the env wts gives each service it starts.",
       inputSchema: pathArg,
     },
     ({ path }) =>
       run(where(path), async (ctx) => {
+        const vars = await worktreeVars(ctx);
+        const env = allEnv(ctx, vars);
+        const envLines = (s: string) => Object.entries(env[s] ?? {}).map(([k, v]) => `    ${k}=${v}`);
         if (ctx.config.mode !== "proxy") {
-          console.log("run mode: wts starts the servers itself on the fixed ports; call wts_switch, do not start them yourself.");
-          return { mode: "run" };
+          console.log("run mode: wts starts the servers itself on the fixed ports, with their env; call wts_switch, do not start them yourself.");
+          for (const s of Object.keys(env)) if (envLines(s).length > 0) console.log([`${s}:`, ...envLines(s)].join(NL));
+          return { mode: "run", env };
         }
-        const { mine } = await planPorts(ctx);
-        const assigned = assignedWithHints(ctx, mine);
-        for (const [s, a] of Object.entries(assigned)) console.log(`${s}: port ${a.port}  ->  ${a.startHint}`);
+        const assigned = Object.fromEntries(Object.entries(assignedWithHints(ctx, vars.ports)).map(([s, a]) => [s, { ...a, env: env[s] ?? {} }]));
+        for (const [s, a] of Object.entries(assigned)) console.log([`${s}: port ${a.port}  ->  ${a.startHint}`, ...envLines(s)].join(NL));
         return { mode: "proxy", worktree: ctx.current, assigned };
       }),
   );
