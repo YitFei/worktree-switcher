@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { parseConfig } from "../src/config.js";
-import { checkTemplate, mergeEnv, parseTemplate, render, renderEnv, toDotenv } from "../src/env.js";
+import { checkTemplate, mergeEnv, parseTemplate, render, renderEnv, shellJoin, toDotenv } from "../src/env.js";
 import { WtsError } from "../src/errors.js";
 import { startHint } from "../src/ports.js";
 
@@ -81,13 +82,29 @@ test("dotenv output quotes values only when needed", () => {
   assert.equal(toDotenv({}), "");
 });
 
+test("wts env -- <cmd>: each argument reaches the program unchanged", () => {
+  assert.equal(shellJoin(["npm", "run", "dev", "--", "--port", "5175"], true), "npm run dev -- --port 5175");
+  assert.equal(shellJoin(["node", "-e", "console.log(1)"], true), 'node -e "console.log(1)"');
+  assert.equal(shellJoin(["a b", 'say "hi"', "C:\\dir\\", ""], true), '"a b" "say \\"hi\\"" C:\\dir\\ ""');
+  assert.equal(shellJoin(["C:\\my dir\\"], true), '"C:\\my dir\\\\"');
+  assert.equal(shellJoin(["node", "-e", "console.log('a b')"], false), "node -e 'console.log('\\''a b'\\'')'");
+
+  // For real, through the platform's shell (what `wts env` uses): the words come back as they went in.
+  const words = ["a b", 'say "hi"', "x&y", "C:\\my dir\\", "(1)"];
+  const script = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+  const r = spawnSync(shellJoin([process.execPath, "-e", script, ...words]), { shell: true, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(r.stdout), words, r.stderr);
+});
+
 test("merging env on Windows replaces a name regardless of case", () => {
   assert.deepEqual(mergeEnv({ Path: "a", X: "1" }, { PATH: "b" }, true), { X: "1", PATH: "b" });
   assert.deepEqual(mergeEnv({ Path: "a" }, { PATH: "b" }, false), { Path: "a", PATH: "b" });
 });
 
-test("start hint: own cmd when set, wrapped in `wts env` when the service has an env", () => {
-  assert.equal(startHint(undefined, "examples/demo", 4174, { cmd: "node web.cjs" }), "cd examples/demo && node web.cjs");
+test("start hint: own cmd wrapped in `wts env` when the service has an env; else the framework hint with the port", () => {
+  // cmd without env: the cmd cannot know the assigned port, so the hint must name it.
+  assert.equal(startHint("vite", "frontend", 5275, { cmd: "npm run dev" }), "cd frontend && npm run dev -- --port 5275 --strictPort");
+  assert.match(startHint(undefined, "examples/demo", 4174, { cmd: "node web.cjs" }), /port 4174/);
   assert.equal(startHint(undefined, "examples/demo", 4174, { cmd: "node web.cjs", envService: "web" }), "cd examples/demo && wts env web -- node web.cjs");
   assert.equal(startHint("vite", "frontend", 5275, { envService: "web" }), "cd frontend && wts env web -- npm run dev -- --port 5275 --strictPort");
   assert.equal(startHint("cra", ".", 3001, { envService: "web" }), "set PORT=3001&& wts env web -- npm start");
