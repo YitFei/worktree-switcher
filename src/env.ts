@@ -109,10 +109,14 @@ export function renderEnv(env: Record<string, string> | undefined, vars: Vars): 
   return out;
 }
 
-/** `KEY=value` lines in dotenv syntax; values that need it are double-quoted. */
+/**
+ * `KEY=value` lines in dotenv syntax. A value is written as-is when it can be (Windows paths keep
+ * their single backslashes), single-quoted (literal, no escapes) when it has spaces, quotes, `#`
+ * or `$`, and double-quoted with escapes only when it has a single quote or a line break.
+ */
 export function toDotenv(env: Record<string, string>): string {
   return Object.entries(env)
-    .map(([k, v]) => `${k}=${/^[^\s"'#\\$`]*$/.test(v) ? v : JSON.stringify(v)}`)
+    .map(([k, v]) => `${k}=${/^[^\s"'#$`]*$/.test(v) ? v : /['\r\n]/.test(v) ? JSON.stringify(v) : `'${v}'`}`)
     .join("\n");
 }
 
