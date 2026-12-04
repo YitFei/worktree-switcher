@@ -287,6 +287,9 @@ selected one), give the frontend its backend's address through [`env`](#per-work
 | `services.<name>.cmd` | run mode: the start command, run as-is in `dir`. Proxy mode: optional, used in the start hint | run mode |
 | `services.<name>.targets` | proxy mode: the port range where each worktree runs this service | proxy mode |
 | `services.<name>.env` | environment variables for the service, `{ "NAME": "template" }` ([Per-worktree env](#per-worktree-env)) | no |
+| `resources.<name>.create` / `.drop` | commands that create and remove something each worktree needs of its own ([Per-worktree resources](#per-worktree-resources)) | no |
+| `resources.<name>.dir` | folder both commands run in, relative to the worktree root (default `.`) | no |
+| `resources.<name>.timeoutSec` | how long `create` or `drop` may run (default 300) | no |
 
 Tips:
 
@@ -307,6 +310,7 @@ Each service can have an `env` map. Its values are templates that wts fills in f
 | `{worktree}` | the worktree's folder name, e.g. `MyApp-feature` |
 | `{self.port}` | this service's port in this worktree |
 | `{<service>.port}` | another service's port in this worktree, e.g. `{api.port}` |
+| `{<resource>.<key>}` | a value printed by a resource's `create`, e.g. `{db.url}` ([Per-worktree resources](#per-worktree-resources)) |
 
 Ports are the fixed ports in run mode and the worktree's **assigned** ports in proxy mode, so in
 proxy mode two worktrees get different values and can run (and be tested) at the same time:
@@ -324,9 +328,55 @@ proxy mode two worktrees get different values and can run (and be tested) at the
   with the env added. The start hint from `wts port` / `wts switch` already does this
   (`cd frontend && wts env web -- npm run dev -- --port 5175 --strictPort`). `wts env` prints the
   values; `wts env web --dotenv > .env.local` writes them for tools that read a file.
-- A token that does not exist (`{db.url}`, `{api.url}`, a typo) is an error when wts.json is
+- A token that does not exist (`{api.url}`, a resource that is not in wts.json, a typo) is an error when wts.json is
   loaded, not silently left in the value. `{{` and `}}` are literal braces.
 - The service names `self` and `worktree` are reserved.
+
+### Per-worktree resources
+
+Some things cannot be shared by two worktrees that run at the same time: a database the tests
+reset, a folder of uploads, a queue. A `resources` entry gives each worktree its own. wts only
+decides **when** your commands run and hands their output to the env; your own scripts do the work.
+
+```json
+"resources": {
+  "db": {
+    "dir": "scripts",
+    "create": "node make-db.js {worktree}",
+    "drop": "node drop-db.js \"{db.name}\""
+  }
+},
+"services": {
+  "api": { "dir": "backend", "port": 5000, "targets": "5001-5099",
+           "env": { "DATABASE_URL": "{db.url}", "PORT": "{self.port}" } }
+}
+```
+
+- **`create`** runs once per worktree, before its services first start: on `wts switch` /
+  `wts restart` in run mode, on `wts env` / `wts port` (and so on the start hint) in proxy mode,
+  and from the MCP tools. It may use `{worktree}`.
+- **What `create` returns:** it exits 0, and every line it prints to stdout of the form
+  `NAME=value` (letters, digits and `_` before the `=`) is a value, usable as
+  `{<resource>.NAME}` in any service's env and in this resource's `drop`. Other lines are just
+  output. A name printed twice keeps its last value. The values are kept per worktree in the repo's
+  git folder (`.git/wts/resources.json`) and are not shown in logs, only their names.
+- **A failed `create`** (non-zero exit, or longer than `timeoutSec`) stops the start: nothing is
+  started and nothing is recorded, so the next start tries again.
+- **`drop`** runs on `wts remove` and `wts prune`, with `{worktree}` and this resource's own
+  values. A failed `drop` is reported and kept: the worktree cannot start on a half-removed
+  resource, and `wts prune` tries again.
+- Resources are created in wts.json order and dropped in reverse.
+- Changing a resource's `create` in wts.json does not re-create existing ones: `wts remove`
+  the worktree first.
+
+### Removing a worktree
+
+- `wts remove [worktree]` — done with a worktree (the current one, or another by folder name or
+  path): stops its services, runs `drop` for its resources, and forgets its assigned ports and
+  selection. The git worktree itself stays; `--delete-worktree` also runs `git worktree remove`.
+- `wts prune [--dry-run]` — for worktrees deleted without `wts remove` (e.g. from your editor or
+  with `git worktree remove`): runs their `drop` from the current worktree's copy of the scripts,
+  retries drops that failed before, and forgets ports of worktrees that are gone.
 
 ## Commands
 
@@ -341,6 +391,8 @@ proxy mode two worktrees get different values and can run (and be tested) at the
 | `wts port [service]` | Proxy mode: this worktree's assigned port(s), start command and env. With a service name it prints just the number. |
 | `wts env [service] [--dotenv]` | The env wts.json gives each service in this worktree; with `--dotenv`, only the `NAME=value` lines of one service. |
 | `wts env <service> -- <command>` | Runs a command (through the shell) with that service's env added and exits with its exit code. |
+| `wts remove [worktree] [--delete-worktree] [--force]` | Stops a worktree's services, drops its resources, forgets its ports. `--delete-worktree` also deletes the git worktree. |
+| `wts prune [--dry-run]` | Drops the resources of worktrees that no longer exist and retries failed drops; forgets their ports. |
 | `wts watch [--auto\|--manual] [--delay 3] [--no-orca] [--ui float\|tray\|none]` | Shows the floating button, runs the proxy, and optionally auto-switches. |
 | `wts proxy` | Proxy mode: runs only the forwarder, without the button. |
 | `wts focus [path]` | Tells a running `wts watch` which worktree you are on (for editor integrations). |
@@ -349,7 +401,8 @@ proxy mode two worktrees get different values and can run (and be tested) at the
 | `wts --version` | The installed version. |
 | `wts mcp` / `wts hook` | The MCP server (stdio) and the Claude Code PreToolUse hook. Your agent starts these, not you. |
 
-`--force` only overrides another worktree's lock. Exit codes: `0` ok, `1` failure, `2` refused.
+`--force` overrides another worktree's lock; with `wts remove --delete-worktree` it also deletes a
+worktree that has changes. Exit codes: `0` ok, `1` failure, `2` refused.
 
 ## The floating button (`wts watch`)
 

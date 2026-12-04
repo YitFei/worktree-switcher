@@ -13,10 +13,19 @@ All notable changes are listed here. The format follows
   at once, each frontend talking to its own backend. Unknown tokens are an error when wts.json loads.
 - `wts env [service] [--dotenv]` prints the values; `wts env <service> -- <command>` runs a command
   with them. Proxy-mode start hints use it, and `wts port` / the `wts_port` MCP tool show the env.
+- Per-worktree resources: wts.json takes an optional `resources` map, each with a `create` and a
+  `drop` command (templates). `create` runs once per worktree before its services first start;
+  the `NAME=value` lines it prints become `{<resource>.NAME}` in the env. A failed `create` stops
+  the start; a failed `drop` is kept for `wts prune`.
+- `wts remove [worktree] [--delete-worktree]`: stop a worktree's services, drop its resources and
+  forget its ports (and optionally delete the git worktree).
+- `wts prune [--dry-run]`: drop the resources of worktrees that no longer exist, retry failed drops,
+  forget their ports.
 
 ### Changed
 - Proxy mode: a service's `cmd`, when set, is used in its start hint.
 - Demo: `web.cjs` reads its API address from `API_URL`, and both servers listen on `PORT` when set.
+  A `scratch` resource (`resource.cjs`) gives each worktree its own data folder, used by the api.
 
 ## [0.1.3] - 2026-10-28
 

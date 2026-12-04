@@ -8,8 +8,9 @@ see [why.md](why.md).
 ```
 src/
   cli.ts            argument parsing, one case per command
-  config.ts         wts.json: parse and validate (mode, services, port ranges, env templates)
-  env.ts            templates ({worktree}, {self.port}, {<service>.port}): parse, check, render
+  config.ts         wts.json: parse and validate (mode, services, port ranges, env templates, resources)
+  env.ts            templates ({worktree}, {self.port}, {<service>.port}, {<resource>.<key>}): parse, check, render
+  resources.ts      per-worktree resources: resources.json, the NAME=value contract of `create`, prune targets
   context.ts        loadContext: current worktree, the repo's worktrees, the Store; remembers the repo
   git.ts            git rev-parse / worktree list
   state.ts          Store (<git-common-dir>/wts/): state.json, lock.json, logs; checkLock
@@ -22,7 +23,8 @@ src/
   init.ts           wts init / wts_init: detect frameworks and ports, propose wts.json
   hook.ts           Claude Code PreToolUse guard
   mcp.ts            MCP server: tools and instructions for agents
-  commands/         status, switch (+restart), stop, logs, lock, focus, select (proxy), env, watch, setup
+  commands/         status, switch (+restart), stop, logs, lock, focus, select (proxy), env, resources
+                    (create/drop, remove, prune), watch, setup
   focus/            focus sources for Auto mode: Orca's state DB, ~/.wts/focus.json
   platform/win.ts   Windows: listeners, process snapshot (exe, command line, cwd), kill tree
   platform/widget.ts  the floating button / tray icon (PowerShell + WinForms) and its IPC
@@ -48,6 +50,8 @@ State is shared by every worktree of a repo through the common git dir, so no da
 | `<git-common-dir>/wts/state.json` | run mode: the owner worktree and, per service, the root PID, its creation time and the port. Proxy mode: the selected worktree (`owner`). |
 | `<git-common-dir>/wts/lock.json` | the worktree that holds the lock, plus a note and the time |
 | `<git-common-dir>/wts/ports.json` | proxy mode: worktree → service → assigned port |
+| `<git-common-dir>/wts/resources.json` | worktree → resource → the values its `create` printed, the `dir` and `drop` it was created with, and a pending failed drop |
+| `<git-common-dir>/wts/resources.lock` | held (with the PID) while a `create` or `drop` runs, so two `wts env` started at once create a resource only once |
 | `<git-common-dir>/wts/logs/<service>.log` | run mode: output of the service command |
 | `~/.wts/repos.json` | projects with a wts.json that this machine has used |
 | `~/.wts/watch.json` | `{auto, showAll, flash}`: the button's remembered choices |
@@ -139,6 +143,32 @@ the worktree path and its ports, fixed ones in run mode, assigned ones (`planPor
 proxy mode. `wts env <service> -- <cmd>` runs the command through the shell with the env merged
 in (`mergeEnv`: on Windows a name replaces any other casing of it), ignores Ctrl+C itself so the
 child can exit first, and exits with the child's code.
+
+### Per-worktree resources (`resources.ts`, `commands/resources.ts`)
+
+wts runs the project's own `create` and `drop` commands; it never knows what a resource is.
+
+- **Create.** `worktreeVars` (used by `wts switch`/`restart` in run mode, `wts env`, `wts port`
+  and the MCP tools) calls `ensureResources`: for each resource in wts.json without a record for
+  this worktree, it takes `resources.lock` (waiting up to 15 minutes for another wts; a lock left by
+  a dead PID is removed), re-reads `resources.json`, renders `create` with `{worktree}` and runs
+  it through the shell in `dir`. Stdout lines `NAME=value` become the values (shown by name only,
+  since they may be secrets); other output is echoed with the resource name as prefix. Exit 0:
+  the record is written at once. Anything else (or `timeoutSec`): a `WtsError`, nothing starts.
+- **Templates.** `create` may use only `{worktree}`; `drop` also its own resource's values;
+  service envs may use every resource's values. Checked when wts.json loads, like every template.
+- **Drop.** `dropResources` runs in reverse creation order with the `drop` from the current
+  wts.json (or the one recorded at create time, when wts.json no longer has the resource), in the
+  resource's `dir` of that worktree, or of the current worktree when the folder is gone. Success
+  forgets the record; failure keeps it, marked `removing` with the reason. A worktree with a
+  `removing` record refuses to start until `wts prune` succeeds.
+- **`wts remove`** stops the worktree's services (run mode: the owned process trees; proxy mode:
+  the servers discovered for it, and its selection), drops its resources, deletes its `ports.json`
+  entry, and with `--delete-worktree` runs `git worktree remove` (refused for the main checkout
+  and for the worktree you are in).
+- **`wts prune`** (`pruneTargets`, pure) drops every record of a worktree that `git worktree
+  list` no longer shows, retries `removing` records, and deletes `ports.json` entries of
+  worktrees that are gone.
 
 ### The forwarder (`proxy.ts`)
 

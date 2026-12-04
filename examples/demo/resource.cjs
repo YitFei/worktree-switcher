@@ -25,6 +25,8 @@ if (action === "create" && arg) {
   }
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`deleted ${dir}`);
+  // Leave nothing behind: the shared parent goes with the last worktree's folder.
+  if (fs.existsSync(root) && fs.readdirSync(root).length === 0) fs.rmdirSync(root);
 } else {
   console.error("usage: node resource.cjs create <worktree> | drop <folder>");
   process.exit(2);
