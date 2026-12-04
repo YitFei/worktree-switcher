@@ -120,6 +120,28 @@ export function toDotenv(env: Record<string, string>): string {
     .join("\n");
 }
 
+/**
+ * One shell command line from argument words, so that each word reaches the program unchanged:
+ * plain words as they are, others quoted for cmd.exe (Microsoft C runtime rules: a quote becomes
+ * \", backslashes before a quote or the closing quote are doubled) or for a POSIX shell (single
+ * quotes). cmd.exe still expands %VAR% inside quotes; that is the shell's, not this function's.
+ */
+export function shellJoin(args: string[], win = process.platform === "win32"): string {
+  return args.map((a) => (win ? quoteWin(a) : quotePosix(a))).join(" ");
+}
+
+const PLAIN_WIN = /^[A-Za-z0-9_\-+=.,:/\\@]+$/;
+const PLAIN_POSIX = /^[A-Za-z0-9_\-+=.,:/@]+$/;
+
+function quoteWin(a: string): string {
+  if (PLAIN_WIN.test(a)) return a;
+  return `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function quotePosix(a: string): string {
+  return PLAIN_POSIX.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`;
+}
+
 /** `base` with `extra` on top. Windows env names are case-insensitive: an override replaces `Path` with `PATH`. */
 export function mergeEnv(base: NodeJS.ProcessEnv, extra: Record<string, string>, win = process.platform === "win32"): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...base };

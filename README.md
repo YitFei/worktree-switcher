@@ -284,7 +284,7 @@ selected one), give the frontend its backend's address through [`env`](#per-work
 | `readyTimeoutSec` | run mode: how long to wait for the ports to listen (default 120) | no |
 | `services.<name>.dir` | folder to run in, relative to the worktree root (default `.`) | no |
 | `services.<name>.port` | the fixed port the browser or app uses | yes |
-| `services.<name>.cmd` | run mode: the start command, run as-is in `dir`. Proxy mode: optional, used in the start hint | run mode |
+| `services.<name>.cmd` | run mode: the start command, run as-is in `dir`. Proxy mode: optional; with an `env` (which gives it `{self.port}`) the start hint runs it | run mode |
 | `services.<name>.targets` | proxy mode: the port range where each worktree runs this service | proxy mode |
 | `services.<name>.env` | environment variables for the service, `{ "NAME": "template" }` ([Per-worktree env](#per-worktree-env)) | no |
 
@@ -340,7 +340,7 @@ proxy mode two worktrees get different values and can run (and be tested) at the
 | `wts lock [--note "..."]` / `wts unlock` | Blocks other worktrees (and agents) from switching or stopping. |
 | `wts port [service]` | Proxy mode: this worktree's assigned port(s), start command and env. With a service name it prints just the number. |
 | `wts env [service] [--dotenv]` | The env wts.json gives each service in this worktree; with `--dotenv`, only the `NAME=value` lines of one service. |
-| `wts env <service> -- <command>` | Runs a command (through the shell) with that service's env added and exits with its exit code. |
+| `wts env <service> -- <command>` | Runs a command (through the shell) with that service's env added and exits with its exit code. Each argument reaches the program unchanged (`wts env api -- node -e "console.log(1)"`); a single quoted argument is run as a whole command line. |
 | `wts watch [--auto\|--manual] [--delay 3] [--no-orca] [--ui float\|tray\|none]` | Shows the floating button, runs the proxy, and optionally auto-switches. |
 | `wts proxy` | Proxy mode: runs only the forwarder, without the button. |
 | `wts focus [path]` | Tells a running `wts watch` which worktree you are on (for editor integrations). |

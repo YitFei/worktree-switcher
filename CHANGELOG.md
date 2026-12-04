@@ -15,7 +15,8 @@ All notable changes are listed here. The format follows
   with them. Proxy-mode start hints use it, and `wts port` / the `wts_port` MCP tool show the env.
 
 ### Changed
-- Proxy mode: a service's `cmd`, when set, is used in its start hint.
+- Proxy mode: a service with both `cmd` and `env` gets `wts env <service> -- <cmd>` as its start hint
+  (the env gives it the assigned port); without `env` the hint names the assigned port as before.
 - Demo: `web.cjs` reads its API address from `API_URL`, and both servers listen on `PORT` when set.
 
 ## [0.1.3] - 2026-10-28

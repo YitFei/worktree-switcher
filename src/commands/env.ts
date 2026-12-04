@@ -2,7 +2,7 @@
 // to start a command with them (proxy mode, where you start the servers yourself).
 import { spawn } from "node:child_process";
 import { planPorts } from "../discover.js";
-import { mergeEnv, renderEnv, toDotenv, type Vars } from "../env.js";
+import { mergeEnv, renderEnv, shellJoin, toDotenv, type Vars } from "../env.js";
 import { WtsError } from "../errors.js";
 import type { CtxWithConfig } from "../context.js";
 
@@ -62,14 +62,17 @@ export async function envCommand(ctx: CtxWithConfig, service: string | undefined
   }
 }
 
-/** Run `command` through the shell with the service's env added, and exit with its exit code. */
+/**
+ * Run `command` through the shell with the service's env added, and exit with its exit code.
+ * Each argument reaches the program unchanged (`shellJoin`); a single argument is a whole command line.
+ */
 function runWithEnv(service: string, env: Record<string, string>, command: string[]): Promise<void> {
   if (command.length === 0) throw new WtsError(`nothing to run: wts env ${service} -- <command>`, 2);
   // Ctrl+C reaches the child too (same console); wait for it to exit instead of dying first.
   const ignore = () => {};
   process.on("SIGINT", ignore);
   return new Promise((resolve, reject) => {
-    const child = spawn(command.join(" "), { shell: true, stdio: "inherit", env: mergeEnv(process.env, env) });
+    const child = spawn(command.length === 1 ? command[0] : shellJoin(command), { shell: true, stdio: "inherit", env: mergeEnv(process.env, env) });
     child.on("error", (e) => reject(new WtsError(`failed to start: ${e.message}`)));
     child.on("exit", (code, signal) => {
       process.off("SIGINT", ignore);
