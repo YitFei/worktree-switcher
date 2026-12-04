@@ -104,12 +104,10 @@ export async function dropResources(ctx: CtxWithConfig, worktree: string, names:
     const key = keyOf(map, worktree);
     const recs = map[key] ?? {};
     const result: DropResult = { dropped: [], failed: [], skipped: [] };
-    const dropOf = (name: string) => (wt: string, rec: ResourceRecord) =>
-      render(ctx.config.resources[name]?.drop ?? rec.drop, { worktree: wt, ports: {}, resources: { [name]: rec.values } });
     for (const name of Object.keys(recs).filter((n) => names.includes(n)).reverse()) {
       const rec = recs[name];
       const res = ctx.config.resources[name];
-      const sharer = liveSharer(map, worktree, name, ctx.worktrees, dropOf(name));
+      const sharer = liveSharer(map, worktree, name, ctx.worktrees, dropCommandOf(ctx, name));
       if (sharer) {
         delete recs[name];
         map[key] = recs;
@@ -145,6 +143,11 @@ export async function dropResources(ctx: CtxWithConfig, worktree: string, names:
     }
     return result;
   });
+}
+
+/** How `name` would be dropped for a worktree: the current wts.json's `drop`, else the recorded one, rendered. */
+function dropCommandOf(ctx: CtxWithConfig, name: string): (worktree: string, rec: ResourceRecord) => string {
+  return (worktree, rec) => render(ctx.config.resources[name]?.drop ?? rec.drop, { worktree, ports: {}, resources: { [name]: rec.values } });
 }
 
 export interface RemoveOptions {
@@ -272,7 +275,8 @@ export interface PruneOptions {
 
 /** `wts prune`: drop the resources of worktrees that no longer exist, and drops that failed before. */
 export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<void> {
-  const targets = pruneTargets(readResourceMap(ctx.store.dir), ctx.worktrees);
+  const map = readResourceMap(ctx.store.dir);
+  const targets = pruneTargets(map, ctx.worktrees);
   const portMap = readPortMap(ctx.store.dir);
   const stalePorts = Object.keys(portMap).filter((k) => !ctx.worktrees.some((w) => samePath(w, k)));
   if (targets.length === 0 && stalePorts.length === 0) {
@@ -280,7 +284,11 @@ export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<voi
     return;
   }
   for (const t of targets) {
-    console.log(`${opts.dryRun ? "would drop" : "dropping"} ${t.resources.join(", ")} of ${t.worktree}${t.vanished ? " (worktree no longer exists)" : " (left by wts remove)"}`);
+    const why = t.vanished ? " (worktree no longer exists)" : " (left by wts remove)";
+    const shared = t.resources.filter((n) => liveSharer(map, t.worktree, n, ctx.worktrees, dropCommandOf(ctx, n)));
+    const drop = t.resources.filter((n) => !shared.includes(n));
+    if (drop.length) console.log(`${opts.dryRun ? "would drop" : "dropping"} ${drop.join(", ")} of ${t.worktree}${why}`);
+    if (shared.length) console.log(`${opts.dryRun ? "would keep" : "keeping"} ${shared.join(", ")} of ${t.worktree}${why}: another live worktree uses the same; only forgotten`);
   }
   for (const k of stalePorts) console.log(`${opts.dryRun ? "would forget" : "forgetting"} the ports of ${k}`);
   if (opts.dryRun) return;

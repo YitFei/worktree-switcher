@@ -212,10 +212,14 @@ test("prune does not drop a resource that a live worktree with the same folder n
   assert.equal(recordsOf(readResourceMap(ctx(newC).store.dir), oldC).box.values.path, recordsOf(readResourceMap(ctx(newC).store.dir), newC).box.values.path);
 
   const warnings: string[] = [];
+  const lines: string[] = [];
   const saved = { log: console.log, error: console.error };
-  console.log = () => {};
+  console.log = (m: string) => lines.push(m);
   console.error = (m: string) => warnings.push(m);
   try {
+    await prune(ctx(newC, [newC]), { dryRun: true });
+    assert.ok(lines.some((l) => /^would keep box of .*old.wt-c .*another live worktree uses the same/.test(l)), lines.join(" | "));
+    assert.ok(!lines.some((l) => /would drop/.test(l)), lines.join(" | "));
     await prune(ctx(newC, [newC]), { dryRun: false });
   } finally {
     Object.assign(console, saved);
