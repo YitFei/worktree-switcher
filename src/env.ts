@@ -1,4 +1,5 @@
-// Per-worktree values for templates in wts.json: `{worktree}`, `{self.port}`, `{<service>.port}`.
+// Per-worktree values for templates in wts.json: `{worktree}`, `{self.port}`, `{<service>.port}` and
+// `{<resource>.<key>}` (a value printed by the resource's `create`).
 // Templates are checked when wts.json is loaded (an unknown token is an error, never passed
 // through as text) and rendered when a worktree's values are known: its ports (the fixed ones in
 // run mode, the assigned ones in proxy mode). Pure: no I/O here.
@@ -42,6 +43,8 @@ export function parseTemplate(template: string): Part[] {
 /** What a template may refer to. */
 export interface Scope {
   services: string[];
+  /** Resource names whose values (`{<resource>.<key>}`) are allowed. */
+  resources?: string[];
   /** Whether `{self.*}` is allowed (only inside a service's own settings). */
   self: boolean;
 }
@@ -50,7 +53,7 @@ export interface Scope {
 export function checkToken(token: string, scope: Scope): string | null {
   if (token === "worktree") return null;
   const dot = token.lastIndexOf(".");
-  if (dot <= 0) return `unknown token {${token}}; use {worktree}, {self.port} or {<service>.port}`;
+  if (dot <= 0) return `unknown token {${token}}; use {worktree}, {self.port}, {<service>.port} or {<resource>.<key>}`;
   const name = token.slice(0, dot);
   const key = token.slice(dot + 1);
   if (name === "self") {
@@ -60,7 +63,10 @@ export function checkToken(token: string, scope: Scope): string | null {
   if (scope.services.includes(name)) {
     return key === "port" ? null : `unknown token {${token}}; a service provides only {${name}.port}`;
   }
-  return `unknown token {${token}}: no service "${name}" in wts.json`;
+  if (scope.resources?.includes(name)) {
+    return ENV_NAME.test(key) ? null : `unknown token {${token}}: a resource value name is like {${name}.url}`;
+  }
+  return `unknown token {${token}}: no ${scope.resources ? "service or resource" : "service"} "${name}" in wts.json`;
 }
 
 /** Throws an Error naming every problem with `template` in `scope`. */
@@ -77,6 +83,8 @@ export interface Vars {
   ports: Record<string, number>;
   /** The service whose settings are rendered (`{self.*}`). */
   self?: string;
+  /** Resource → the values its `create` printed for this worktree. */
+  resources?: Record<string, Record<string, string>>;
 }
 
 /** Render a checked template. Throws an Error when a value is not known (e.g. no port assigned yet). */
@@ -91,6 +99,15 @@ function valueOf(token: string, vars: Vars): string {
   const dot = token.lastIndexOf(".");
   const name = token.slice(0, dot) === "self" ? vars.self : token.slice(0, dot);
   if (name === undefined) throw new Error(`{${token}} is only known inside a service's env`);
+  const values = vars.resources?.[name];
+  if (values) {
+    const value = values[token.slice(dot + 1)];
+    if (value === undefined) {
+      const known = Object.keys(values);
+      throw new Error(`{${token}}: resource "${name}" has no value "${token.slice(dot + 1)}" (its create printed ${known.length ? known.join(", ") : "no NAME=value lines"})`);
+    }
+    return value;
+  }
   const port = vars.ports[name];
   if (port === undefined) throw new Error(`{${token}}: no port for service "${name}" in this worktree (is its range full?)`);
   return String(port);

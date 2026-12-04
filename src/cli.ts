@@ -17,6 +17,7 @@ import { proposeInit, writeInit } from "./init.js";
 import { setup } from "./commands/setup.js";
 import { envCommand, serviceEnv, worktreeVars } from "./commands/env.js";
 import { toDotenv } from "./env.js";
+import { prune, removeWorktree } from "./commands/resources.js";
 import { VERSION } from "./version.js";
 
 const USAGE = `wts — switch which git worktree owns the repo's dev-server ports
@@ -30,6 +31,11 @@ Usage (run inside any worktree that has a wts.json):
   wts env [service] [--dotenv]   the env wts.json gives each service in this worktree
   wts env <service> -- <cmd>     run a command with that service's env (proxy mode: start your server)
   wts stop [--force]             stop services owned by worktrees of this repo
+  wts remove [worktree] [--delete-worktree] [--force]
+                                 done with a worktree: stop its services, run its resources' drop,
+                                 forget its ports; --delete-worktree also runs git worktree remove
+  wts prune [--dry-run]          drop the resources of worktrees that no longer exist (and drops
+                                 that failed before), forget their ports
   wts logs [service] [-n 50] [-f]
   wts lock [--note "..."] [--force]
   wts unlock [--force]
@@ -81,6 +87,7 @@ async function main(all: string[]): Promise<void> {
       "no-mcp": { type: "boolean", default: false },
       "no-hook": { type: "boolean", default: false },
       dotenv: { type: "boolean", default: false },
+      "delete-worktree": { type: "boolean", default: false },
     },
   });
   const [command, arg] = positionals;
@@ -152,6 +159,10 @@ async function main(all: string[]): Promise<void> {
       }
       return;
     }
+    case "remove":
+      return removeWorktree(loadContextWithConfig(cwd), arg, { force: values.force, deleteWorktree: values["delete-worktree"] });
+    case "prune":
+      return prune(loadContextWithConfig(cwd), { dryRun: values["dry-run"] });
     case "env":
       return envCommand(loadContextWithConfig(cwd), arg, { dotenv: values.dotenv, run: rest });
     case "init": {

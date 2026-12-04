@@ -7,7 +7,7 @@ import { checkLock } from "../src/state.js";
 
 test("parses a valid config with defaults", () => {
   const c = parseConfig(JSON.stringify({ services: { web: { port: 5173, cmd: "npm run dev" } } }), "wts.json");
-  assert.deepEqual(c, { mode: "run", readyTimeoutSec: 120, services: { web: { dir: ".", port: 5173, cmd: "npm run dev" } } });
+  assert.deepEqual(c, { mode: "run", readyTimeoutSec: 120, services: { web: { dir: ".", port: 5173, cmd: "npm run dev" } }, resources: {} });
 });
 
 test("parses a proxy-mode config: targets instead of cmd", () => {

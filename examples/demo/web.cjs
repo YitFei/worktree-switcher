@@ -15,8 +15,11 @@ const color = COLOR || PALETTE[[...name].reduce((h, c) => (h * 31 + c.charCodeAt
 
 const server = http.createServer(async (req, res) => {
   let api = "not reachable";
+  let data = "none";
   try {
-    api = (await (await fetch(API_URL)).json()).worktree;
+    const j = await (await fetch(API_URL)).json();
+    api = j.worktree;
+    if (j.dataDir) data = `${j.dataDir} (${j.rows} requests so far)`;
   } catch {}
   res.setHeader("content-type", "text/html; charset=utf-8");
   res.end(`<!doctype html><title>wts demo · ${name}</title>
@@ -25,6 +28,7 @@ const server = http.createServer(async (req, res) => {
   <button style="background:${color};color:white;font-size:2rem;padding:1rem 3rem;border:0;border-radius:8px">${name}</button>
   <p>web from <code>${worktree}</code></p>
   <p>api from <code>${api}</code> (via <code>${API_URL}</code>)</p>
+  <p>api data folder <code>${data}</code></p>
 </div>`);
 });
 

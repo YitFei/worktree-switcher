@@ -62,7 +62,7 @@ test("wts.json env: parsed, checked at load time", () => {
   assert.equal(c.services.api.env, undefined);
 
   const bad: [object, RegExp][] = [
-    [{ web: { port: 1, cmd: "x", env: { A: "{db.url}" } } }, /services\.web\.env\.A: unknown token \{db\.url\}: no service "db"/],
+    [{ web: { port: 1, cmd: "x", env: { A: "{db.url}" } } }, /services\.web\.env\.A: unknown token \{db\.url\}: no service or resource "db"/],
     [{ web: { port: 1, cmd: "x", env: { A: "{web.port" } } }, /services\.web\.env\.A: unclosed/],
     [{ web: { port: 1, cmd: "x", env: { A: 1 } } }, /env must be an object/],
     [{ web: { port: 1, cmd: "x", env: { "BAD-NAME": "x" } } }, /env must be an object/],

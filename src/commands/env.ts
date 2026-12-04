@@ -5,14 +5,18 @@ import { planPorts } from "../discover.js";
 import { mergeEnv, renderEnv, shellJoin, toDotenv, type Vars } from "../env.js";
 import { WtsError } from "../errors.js";
 import type { CtxWithConfig } from "../context.js";
+import { ensureResources } from "./resources.js";
 
-/** This worktree's template values: its ports (fixed in run mode, assigned in proxy mode). */
+/**
+ * This worktree's template values: its ports (fixed in run mode, assigned in proxy mode) and the
+ * values of its resources. The first call in a worktree assigns its ports and creates its resources.
+ */
 export async function worktreeVars(ctx: CtxWithConfig): Promise<Vars> {
   const ports =
     ctx.config.mode === "proxy"
       ? (await planPorts(ctx)).mine
       : Object.fromEntries(Object.entries(ctx.config.services).map(([name, svc]) => [name, svc.port]));
-  return { worktree: ctx.current, ports };
+  return { worktree: ctx.current, ports, resources: await ensureResources(ctx) };
 }
 
 /** One service's env in this worktree. */
