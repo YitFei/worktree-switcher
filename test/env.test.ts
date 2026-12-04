@@ -75,7 +75,9 @@ test("wts.json env: parsed, checked at load time", () => {
 
 test("dotenv output quotes values only when needed", () => {
   assert.equal(toDotenv({ PORT: "4174", URL: "http://localhost:4242/" }), "PORT=4174\nURL=http://localhost:4242/");
-  assert.equal(toDotenv({ A: "has space", B: 'q"uote' }), 'A="has space"\nB="q\\"uote"');
+  assert.equal(toDotenv({ DIR: "C:\\data\\wt-a" }), "DIR=C:\\data\\wt-a"); // Windows paths stay readable and literal
+  assert.equal(toDotenv({ A: "has space", B: 'q"uote', C: "C:\\My Data" }), "A='has space'\nB='q\"uote'\nC='C:\\My Data'");
+  assert.equal(toDotenv({ D: "it's", E: "two\nlines" }), 'D="it\'s"\nE="two\\nlines"');
   assert.equal(toDotenv({}), "");
 });
 
