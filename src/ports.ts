@@ -84,32 +84,38 @@ export function assignPorts(
 
 export interface HintOptions {
   /**
-   * The service's `cmd` from wts.json (proxy mode): used as-is only together with `envService`,
-   * where the env can give it the assigned port (`{self.port}`). Without an env a plain `cmd` would
-   * not know the assigned port, so the framework hint (which names the port) is used instead.
+   * The service's `cmd` from wts.json (proxy mode): used as-is only when the service has an env,
+   * which can give it the assigned port (`{self.port}`). Without an env a plain `cmd` would not
+   * know the assigned port, so the framework hint (which names the port) is used instead.
    */
   cmd?: string;
-  /** Set when the service has an `env` in wts.json: the command then runs through `wts env <service> --`. */
-  envService?: string;
+  /** The names in the service's `env` (empty or missing: no env). */
+  envNames?: string[];
 }
 
-/** How to start a service on its assigned port: its own `cmd` (when it has an env), or a command by framework. */
-export function startHint(framework: string | undefined, dir: string, port: number, opts: HintOptions = {}): string {
-  const cd = dir === "." ? "" : `cd ${dir} && `;
-  const withEnv = (cmd: string) => (opts.envService ? `wts env ${opts.envService} -- ${cmd}` : cmd);
-  if (opts.envService && opts.cmd?.trim()) return `${cd}${withEnv(opts.cmd.trim())}`;
+/**
+ * How to start a service on its assigned port. Always `wts env <service> -- <command>`: wts runs the
+ * command in the service's `dir` with its env, so the hint needs no `cd … &&` (Windows PowerShell
+ * 5.1 has no `&&`, cmd.exe no `;`) and works pasted into PowerShell 7 and 5.1, cmd and POSIX
+ * shells alike (see splitArgv for PowerShell and the `--`).
+ */
+export function startHint(service: string, framework: string | undefined, port: number, opts: HintOptions = {}): string {
+  const env = opts.envNames ?? [];
+  const run = (cmd: string) => `wts env ${service} -- ${cmd}`;
+  if (env.length > 0 && opts.cmd?.trim()) return run(opts.cmd.trim());
   switch (framework) {
     case "vite":
-      return `${cd}${withEnv(`npm run dev -- --port ${port} --strictPort`)}`;
+      return run(`npm run dev -- --port ${port} --strictPort`);
     case "next":
-      return `${cd}${withEnv(`npm run dev -- -p ${port}`)}`;
+      return run(`npm run dev -- -p ${port}`);
     case "cra":
-      return `${cd}set PORT=${port}&& ${withEnv("npm start")}`;
+      // react-scripts takes its port only from PORT, which no shell-neutral command line can set.
+      return env.includes("PORT")
+        ? run("npm start")
+        : `add "PORT": "{self.port}" to services.${service}.env in wts.json (the port is ${port}), then: ${run("npm start")}`;
     case "dotnet":
-      return `${cd}${withEnv(`dotnet run --urls http://localhost:${port}`)}`;
+      return run(`dotnet run --urls http://localhost:${port}`);
     default:
-      return opts.envService
-        ? `${cd}start the server on port ${port} with its env: wts env ${opts.envService} -- <your start command>`
-        : `${cd}start the server on port ${port} (e.g. npm run dev -- --port ${port})`;
+      return `start the server on port ${port}${env.length > 0 ? " with its env" : ""}: ${run("<your start command>")}`;
   }
 }

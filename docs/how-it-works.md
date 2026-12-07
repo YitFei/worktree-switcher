@@ -51,7 +51,7 @@ State is shared by every worktree of a repo through the common git dir, so no da
 | `<git-common-dir>/wts/lock.json` | the worktree that holds the lock, plus a note and the time |
 | `<git-common-dir>/wts/ports.json` | proxy mode: worktree → service → assigned port |
 | `<git-common-dir>/wts/resources.json` | worktree → resource → the values its `create` printed, the `dir` and `drop` it was created with, and a pending failed drop |
-| `<git-common-dir>/wts/resources.lock` | held (with the PID) while a `create` or `drop` runs, so two `wts env` started at once create a resource only once |
+| `<git-common-dir>/wts/resources.lock` | held (with the PID) while a `create` or `drop` runs, so two `wts env` started at once create a resource only once; an empty one is busy for 10 s (its PID is still being written) |
 | `<git-common-dir>/wts/logs/<service>.log` | run mode: output of the service command |
 | `~/.wts/repos.json` | projects with a wts.json that this machine has used |
 | `~/.wts/watch.json` | `{auto, showAll, flash}`: the button's remembered choices |
@@ -129,10 +129,17 @@ above. When a worktree has several candidates, the one on its assigned port wins
 - a worktree already running a service inside the range keeps (or adopts) that port;
 - otherwise it gives the lowest port in the range that no worktree holds and nothing listens on.
 
-`startHint()` turns an assigned port into a start command: the service's own `cmd` when
-wts.json has one, else one for the detected framework, e.g. `npm run dev -- --port 5175 --strictPort`.
-When the service has an `env`, the command is wrapped in `wts env <service> -- …`.
+`startHint()` turns an assigned port into a start command, always `wts env <service> -- <command>`:
+the service's own `cmd` when it has an `env` (the env gives it the port), else one for the detected
+framework with the port in it, e.g. `wts env web -- npm run dev -- --port 5175 --strictPort`.
+`wts env` runs the command in the service's `dir`, so the hint has no `cd … &&` (Windows
+PowerShell 5.1 has no `&&`, cmd has no `;`) and works pasted into any of them.
 `wts port`, `wts status` and `wts_status` show it.
+
+PowerShell drops the first `--` of a command line before npm's `wts.ps1` shim passes it on, so
+`splitArgv()` (`args.ts`) does not need it: after `env <service>`, the first word that is not a
+`wts env` option (`--dotenv`, `--help`) starts the command; a `--` there is removed. Other
+commands are parsed as they are.
 
 ### Env templates (`env.ts`)
 
@@ -151,10 +158,16 @@ wts runs the project's own `create` and `drop` commands; it never knows what a r
 - **Create.** `worktreeVars` (used by `wts switch`/`restart` in run mode, `wts env`, `wts port`
   and the MCP tools) calls `ensureResources`: for each resource in wts.json without a record for
   this worktree, it takes `resources.lock` (waiting up to 15 minutes for another wts; a lock left by
-  a dead PID is removed), re-reads `resources.json`, renders `create` with `{worktree}` and runs
+  a dead PID is removed; an empty one is being written by a starting wts and is removed only when
+  it is older than 10 s), re-reads `resources.json`, renders `create` with `{worktree}` and runs
   it through the shell in `dir`. Stdout lines `NAME=value` become the values (shown by name only,
-  since they may be secrets); other output is echoed with the resource name as prefix. Exit 0:
-  the record is written at once. Anything else (or `timeoutSec`): a `WtsError`, nothing starts.
+  since they may be secrets); other output is echoed with the resource name as prefix. Exit 0 with
+  every key that wts.json uses (`neededKeys`: `{<resource>.<key>}` in a service env or the
+  resource's `drop`): the record is written at once. Anything else (a missing key, a non-zero exit,
+  `timeoutSec`): a `WtsError`, nothing recorded, nothing starts.
+- **resources.json.** A missing file is "no resources"; a file that does not parse is a
+  `WtsError` naming it, and is never overwritten (it holds every worktree's records). Writes go to
+  `resources.json.<pid>.tmp`, then a rename.
 - **Templates.** `create` may use only `{worktree}`; `drop` also its own resource's values;
   service envs may use every resource's values. Checked when wts.json loads, like every template.
 - **Drop.** `dropResources` runs in reverse creation order with the `drop` from the current

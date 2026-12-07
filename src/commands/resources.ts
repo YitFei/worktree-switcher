@@ -13,6 +13,7 @@ import { readPortMap, writePortMap } from "../ports.js";
 import {
   keyOf,
   liveSharer,
+  neededKeys,
   parseValueLine,
   pruneTargets,
   readResourceMap,
@@ -25,6 +26,8 @@ import { inspect, label, ports, sleep, type CtxWithConfig } from "../context.js"
 import { stopOwned } from "./stop.js";
 
 const LOCK_WAIT_MS = 15 * 60_000;
+/** A lock file with no pid yet is being written by a starting wts; only older than this is it stale. */
+const LOCK_GRACE_MS = 10_000;
 
 /**
  * The values of this worktree's resources, creating the ones that do not exist yet (in wts.json
@@ -52,6 +55,15 @@ export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string
       const r = await runCommand(name, cmd, cwd, res.timeoutSec);
       if (r.error) {
         throw new WtsError(`resources.${name}.create failed (${r.error}): ${cmd}\nNothing was started. Fix the command or what it needs, then try again.`);
+      }
+      const absent = neededKeys(ctx.config, name).filter((k) => !(k in r.values));
+      if (absent.length > 0) {
+        const printed = Object.keys(r.values);
+        throw new WtsError(
+          `resources.${name}.create exited 0 but printed no ${absent.map((k) => `${k}=`).join(", ")} line ` +
+            `(wts.json uses {${name}.${absent[0]}}; it printed ${printed.length ? printed.join(", ") : "no NAME=value lines"}; names are case-sensitive): ${cmd}\n` +
+            `Nothing was recorded or started. Fix the command or wts.json, then try again; the command runs again, so it must cope with what this run made.`,
+        );
       }
       const record: ResourceRecord = { values: r.values, dir: res.dir, drop: res.drop, createdAt: new Date().toISOString() };
       const key = keyOf(map, ctx.current);
@@ -368,17 +380,22 @@ async function withLock<T>(storeDir: string, fn: () => Promise<T>): Promise<T> {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       let holder = 0;
+      let ageMs = 0;
       try {
         holder = Number(fs.readFileSync(file, "utf8").trim()) || 0;
+        ageMs = Date.now() - fs.statSync(file).mtimeMs;
       } catch {
-        continue; // released between the two calls
+        continue; // released between the calls
       }
-      if (!pidAlive(holder)) {
+      // The file is created before its pid is written: no pid yet means "being taken", not "dead".
+      const stale = holder ? !pidAlive(holder) : ageMs > LOCK_GRACE_MS;
+      if (stale) {
         fs.rmSync(file, { force: true }); // left by a wts that died
         continue;
       }
-      if (Date.now() > deadline) throw new WtsError(`another wts (pid ${holder}) is still creating or dropping resources; try again later`);
-      if (!told) console.error(`waiting for another wts (pid ${holder}) that is creating or dropping resources`);
+      const who = holder ? `another wts (pid ${holder})` : "another wts";
+      if (Date.now() > deadline) throw new WtsError(`${who} is still creating or dropping resources; try again later`);
+      if (!told) console.error(`waiting for ${who} that is creating or dropping resources`);
       told = true;
       await sleep(300);
     }

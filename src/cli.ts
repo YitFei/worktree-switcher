@@ -19,6 +19,7 @@ import { envCommand, serviceEnv, worktreeVars } from "./commands/env.js";
 import { toDotenv } from "./env.js";
 import { prune, removeWorktree } from "./commands/resources.js";
 import { VERSION } from "./version.js";
+import { splitArgv } from "./args.js";
 
 const USAGE = `wts — switch which git worktree owns the repo's dev-server ports
 
@@ -57,10 +58,8 @@ Usage (run inside any worktree that has a wts.json):
 to a worktree of this repo are never killed.`;
 
 async function main(all: string[]): Promise<void> {
-  // `wts env <service> -- <cmd ...>`: everything after the first `--` is the command, untouched.
-  const dashes = all.indexOf("--");
-  const argv = dashes < 0 ? all : all.slice(0, dashes);
-  const rest = dashes < 0 ? undefined : all.slice(dashes + 1);
+  // `wts env <service> [--] <cmd ...>`: the command, untouched (see splitArgv for why `--` is optional).
+  const { argv, run: rest } = splitArgv(all);
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,

@@ -6,6 +6,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 - Per-worktree env: services in wts.json take an optional `env` map whose values are templates
   (`{worktree}`, `{self.port}`, `{<service>.port}`). Run mode sets it on the services wts starts;
@@ -25,8 +27,24 @@ All notable changes are listed here. The format follows
   forget their ports.
 
 ### Changed
-- Proxy mode: a service with both `cmd` and `env` gets `wts env <service> -- <cmd>` as its start hint
-  (the env gives it the assigned port); without `env` the hint names the assigned port as before.
+- Proxy mode: every start hint is `wts env <service> -- <command>`: the service's `cmd` when it has
+  an `env` (the env gives it the assigned port), else the framework's command with the port in it.
+  `wts env` runs the command in the service's `dir`, so hints have no `cd … &&` and work pasted into
+  PowerShell 7, Windows PowerShell 5.1, cmd and a POSIX shell.
+
+### Fixed
+- From PowerShell, `wts env <service> -- <command>` printed the env and exited 0 without running
+  anything (PowerShell drops the first `--` before npm's `wts.ps1` shim passes it on). After the
+  service name the `--` is now optional: the first word that is not a `wts env` option starts the
+  command.
+- A `resources.json` that is not valid JSON was read as empty and then overwritten, forgetting every
+  other worktree's resources. wts now stops with a message naming the file and leaves it as it is,
+  and writes it through a temporary file and a rename.
+- Two wts starting at once could both take `resources.lock` (an empty lock, whose PID was still
+  being written, was taken for one left by a dead wts). An empty lock is now busy for 10 seconds.
+- A `create` that exits 0 without a value wts.json uses (`{<resource>.<key>}` in a service env or the
+  resource's `drop`) was recorded, and the worktree stayed stuck until `wts remove`. It is now a
+  failed create: nothing recorded, the message names the missing key, the next start runs it again.
 - Demo: `web.cjs` reads its API address from `API_URL`, and both servers listen on `PORT` when set.
   A `scratch` resource (`resource.cjs`) gives each worktree its own data folder, used by the api.
 
@@ -92,7 +110,8 @@ The first public release. Windows only, Node 22+.
   `--dry-run`, `--no-mcp`, `--no-hook`) and prints the Codex snippet.
 - A demo in `examples/demo`: a Node.js frontend and a Node.js backend, with no dependencies.
 
-[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/YitFei/worktree-switcher/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/YitFei/worktree-switcher/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/YitFei/worktree-switcher/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/YitFei/worktree-switcher/compare/v0.1.0...v0.1.1

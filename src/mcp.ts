@@ -45,9 +45,9 @@ Proxy mode (wts_status / wts_port say "mode: proxy"): here you DO start your wor
 - The fixed ports (e.g. 5173) are held by the wts proxy. That is expected: do not treat them as taken by someone
   else, do not pick another port by trial and error, do not write temporary configs to move them.
 - Your worktree has an assigned port per service: call wts_port (or wts_status) and start each server with the
-  startHint it gives (e.g. npm run dev -- --port 5175 --strictPort), from your worktree. When a service has an env in
-  wts.json, the startHint runs it through \`wts env <service> -- <command>\`, which gives it this worktree's values (its own
-  ports, e.g. the URL of its own API); keep that prefix. To run tests against your worktree, read the values from wts_port.
+  startHint it gives (e.g. wts env web -- npm run dev -- --port 5175 --strictPort), from your worktree: \`wts env <service>\`
+  runs the command in the service's folder with this worktree's values (its own ports, e.g. the URL of its own API); keep
+  that prefix and do not add a cd. To run tests against your worktree, read the values from wts_port.
 - Then call wts_switch: it points the fixed ports at your worktree, stops nothing, and reports services that are
   not running yet. The user opens the usual URL (the fixed port).
 - Never change the app's own proxy or URL settings (e.g. Vite's /api target, .env API URLs) to point at your assigned
