@@ -49,7 +49,7 @@ test("wts env runs the command in the service's dir with its env, whether the --
     const r = spawnSync(process.execPath, [CLI, "env", "api", ...dashes, process.execPath, "-e", script, "two words", "--flag"], { cwd: dir, env, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
     const out = JSON.parse(r.stdout.trim().split("\n").pop()!);
-    assert.equal(fs.realpathSync(out.cwd), fs.realpathSync(path.join(dir, "svc")));
+    assert.equal(fs.realpathSync.native(out.cwd), fs.realpathSync.native(path.join(dir, "svc"))); // native: CI temp paths are 8.3 short names
     assert.equal(out.port, "47822");
     assert.equal(out.who, path.basename(dir));
     assert.deepEqual(out.args, ["two words", "--flag"]);
