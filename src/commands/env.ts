@@ -1,6 +1,8 @@
 // `wts env`: the environment variables wts.json gives each service in this worktree, and a way
 // to start a command with them (proxy mode, where you start the servers yourself).
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { planPorts } from "../discover.js";
 import { mergeEnv, renderEnv, shellJoin, toDotenv, type Vars } from "../env.js";
 import { WtsError } from "../errors.js";
@@ -48,7 +50,7 @@ export async function envCommand(ctx: CtxWithConfig, service: string | undefined
   const vars = await worktreeVars(ctx);
   if (service) {
     const env = serviceEnv(ctx, service, vars);
-    if (opts.run) return runWithEnv(service, env, opts.run);
+    if (opts.run) return runWithEnv(service, env, opts.run, serviceDir(ctx, service));
     const text = toDotenv(env);
     if (text) console.log(text);
     else if (!opts.dotenv) console.log(`(services.${service} has no env in wts.json)`);
@@ -66,17 +68,25 @@ export async function envCommand(ctx: CtxWithConfig, service: string | undefined
   }
 }
 
+/** The folder a service runs in: its `dir` in this worktree. */
+function serviceDir(ctx: CtxWithConfig, service: string): string {
+  const dir = path.join(ctx.current, ctx.config.services[service].dir);
+  if (!fs.existsSync(dir)) throw new WtsError(`services.${service}.dir does not exist: ${dir}`);
+  return dir;
+}
+
 /**
- * Run `command` through the shell with the service's env added, and exit with its exit code.
+ * Run `command` through the shell in the service's `dir` (so a start hint needs no `cd`), with the
+ * service's env added, and exit with its exit code.
  * Each argument reaches the program unchanged (`shellJoin`); a single argument is a whole command line.
  */
-function runWithEnv(service: string, env: Record<string, string>, command: string[]): Promise<void> {
+function runWithEnv(service: string, env: Record<string, string>, command: string[], cwd: string): Promise<void> {
   if (command.length === 0) throw new WtsError(`nothing to run: wts env ${service} -- <command>`, 2);
   // Ctrl+C reaches the child too (same console); wait for it to exit instead of dying first.
   const ignore = () => {};
   process.on("SIGINT", ignore);
   return new Promise((resolve, reject) => {
-    const child = spawn(command.length === 1 ? command[0] : shellJoin(command), { shell: true, stdio: "inherit", env: mergeEnv(process.env, env) });
+    const child = spawn(command.length === 1 ? command[0] : shellJoin(command), { shell: true, cwd, stdio: "inherit", env: mergeEnv(process.env, env) });
     child.on("error", (e) => reject(new WtsError(`failed to start: ${e.message}`)));
     child.on("exit", (code, signal) => {
       process.off("SIGINT", ignore);

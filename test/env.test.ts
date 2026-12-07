@@ -101,12 +101,16 @@ test("merging env on Windows replaces a name regardless of case", () => {
   assert.deepEqual(mergeEnv({ Path: "a" }, { PATH: "b" }, false), { Path: "a", PATH: "b" });
 });
 
-test("start hint: own cmd wrapped in `wts env` when the service has an env; else the framework hint with the port", () => {
+test("start hint: always wts env <service> -- <command>, no cd; own cmd only with an env, else the framework command with the port", () => {
   // cmd without env: the cmd cannot know the assigned port, so the hint must name it.
-  assert.equal(startHint("vite", "frontend", 5275, { cmd: "npm run dev" }), "cd frontend && npm run dev -- --port 5275 --strictPort");
-  assert.match(startHint(undefined, "examples/demo", 4174, { cmd: "node web.cjs" }), /port 4174/);
-  assert.equal(startHint(undefined, "examples/demo", 4174, { cmd: "node web.cjs", envService: "web" }), "cd examples/demo && wts env web -- node web.cjs");
-  assert.equal(startHint("vite", "frontend", 5275, { envService: "web" }), "cd frontend && wts env web -- npm run dev -- --port 5275 --strictPort");
-  assert.equal(startHint("cra", ".", 3001, { envService: "web" }), "set PORT=3001&& wts env web -- npm start");
-  assert.match(startHint(undefined, ".", 5343, { envService: "api" }), /wts env api -- <your start command>/);
+  assert.equal(startHint("web", "vite", 5275, { cmd: "npm run dev" }), "wts env web -- npm run dev -- --port 5275 --strictPort");
+  assert.match(startHint("web", undefined, 4174, { cmd: "node web.cjs" }), /port 4174: wts env web -- <your start command>/);
+  assert.equal(startHint("web", undefined, 4174, { cmd: "node web.cjs", envNames: ["PORT"] }), "wts env web -- node web.cjs");
+  assert.equal(startHint("web", "vite", 5275, { envNames: ["API_URL"] }), "wts env web -- npm run dev -- --port 5275 --strictPort");
+  assert.equal(startHint("web", "cra", 3001, { envNames: ["PORT"] }), "wts env web -- npm start");
+  assert.match(startHint("web", "cra", 3001), /add "PORT": "\{self\.port\}" to services\.web\.env .*port is 3001.*wts env web -- npm start/);
+  assert.match(startHint("api", undefined, 5343, { envNames: ["X"] }), /with its env: wts env api -- <your start command>/);
+  for (const h of [startHint("web", "vite", 1), startHint("api", "dotnet", 1), startHint("web", "next", 1)]) {
+    assert.doesNotMatch(h, /&&|;|\bcd\b/, h); // nothing a shell would read differently
+  }
 });

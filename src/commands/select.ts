@@ -30,7 +30,7 @@ export function assignedWithHints(ctx: CtxWithConfig, mine: Record<string, numbe
   for (const [name, svc] of Object.entries(ctx.config.services)) {
     const port = mine[name];
     if (port === undefined) continue;
-    const hint = startHint(frameworkFor(ctx.current, svc.dir), svc.dir, port, { cmd: svc.cmd, envService: svc.env && Object.keys(svc.env).length > 0 ? name : undefined });
+    const hint = startHint(name, frameworkFor(ctx.current, svc.dir), port, { cmd: svc.cmd, envNames: Object.keys(svc.env ?? {}) });
     out[name] = { port, startHint: hint };
   }
   return out;

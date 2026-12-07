@@ -46,9 +46,9 @@ test("discovery prefers the worktree's assigned port over a lower one", () => {
 });
 
 test("start hints follow the framework", () => {
-  assert.equal(startHint("vite", "frontend", 5275), "cd frontend && npm run dev -- --port 5275 --strictPort");
-  assert.equal(startHint("dotnet", "backend/Api", 5343), "cd backend/Api && dotnet run --urls http://localhost:5343");
-  assert.match(startHint(undefined, ".", 5343), /port 5343/);
+  assert.equal(startHint("web", "vite", 5275), "wts env web -- npm run dev -- --port 5275 --strictPort");
+  assert.equal(startHint("api", "dotnet", 5343), "wts env api -- dotnet run --urls http://localhost:5343");
+  assert.match(startHint("api", undefined, 5343), /port 5343/);
 });
 
 test("MCP: a worktree without wts.json is told another worktree has one", async () => {
