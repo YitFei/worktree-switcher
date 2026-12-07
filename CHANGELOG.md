@@ -6,6 +6,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 - Per-worktree env: services in wts.json take an optional `env` map whose values are templates
   (`{worktree}`, `{self.port}`, `{<service>.port}`). Run mode sets it on the services wts starts;
@@ -108,7 +110,8 @@ The first public release. Windows only, Node 22+.
   `--dry-run`, `--no-mcp`, `--no-hook`) and prints the Codex snippet.
 - A demo in `examples/demo`: a Node.js frontend and a Node.js backend, with no dependencies.
 
-[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/YitFei/worktree-switcher/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/YitFei/worktree-switcher/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/YitFei/worktree-switcher/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/YitFei/worktree-switcher/compare/v0.1.0...v0.1.1
