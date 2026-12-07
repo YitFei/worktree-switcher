@@ -9,10 +9,13 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ worktree, pid: process.pid }));
 });
 
-/** Like Vite: the first free port from `port` upward (proxy mode keeps the fixed port busy). */
-function listen(server, port, label) {
-  server.once("error", (e) => (e.code === "EADDRINUSE" && port < 65535 ? listen(server, port + 1, label) : console.error(e.message)));
+/**
+ * PORT (set by `wts env` from wts.json) is used as-is. Without it, like Vite: the first free port
+ * from `port` upward (proxy mode keeps the fixed port busy).
+ */
+function listen(server, port, label, strict) {
+  server.once("error", (e) => (e.code === "EADDRINUSE" && !strict && port < 65535 ? listen(server, port + 1, label) : console.error(e.message)));
   server.listen(port, () => console.log(`${label} listening on http://localhost:${port} from`, worktree));
 }
 
-listen(server, 4241, "api");
+listen(server, Number(process.env.PORT) || 4241, "api", !!process.env.PORT);

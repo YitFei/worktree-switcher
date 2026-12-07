@@ -10,6 +10,8 @@ import { inspect, label, ports, sleep, type CtxWithConfig } from "../context.js"
 import { tail } from "./logs.js";
 import { stopOwned } from "./stop.js";
 import { selectWorktree, type SelectResult } from "./select.js";
+import { serviceEnv, worktreeVars } from "./env.js";
+import { mergeEnv } from "../env.js";
 
 const RUNNER = fileURLToPath(new URL("../runner.js", import.meta.url));
 const POLL_MS = 1000;
@@ -37,6 +39,10 @@ export async function switchTo(ctx: CtxWithConfig, force: boolean, opts: { resta
     return;
   }
 
+  // Render every env before stopping anything, so a value that cannot be rendered does not leave the ports empty.
+  const vars = await worktreeVars(ctx);
+  const envs = Object.fromEntries(Object.keys(ctx.config.services).map((name) => [name, serviceEnv(ctx, name, vars)]));
+
   const previous = [...new Set(statuses.flatMap((s) => (s.worktree ? [s.worktree] : [])))];
   if (previous.length === 0) {
     console.log("ports are free");
@@ -46,20 +52,23 @@ export async function switchTo(ctx: CtxWithConfig, force: boolean, opts: { resta
     console.log("stopped");
   }
 
-  const started = start(ctx);
+  const started = start(ctx, envs);
   await waitReady(ctx, started);
   console.log(`now serving from ${label(ctx.current, ctx.current)}`);
 }
 
-function start(ctx: CtxWithConfig): State {
+function start(ctx: CtxWithConfig, envs: Record<string, Record<string, string>>): State {
   const services: Record<string, ServiceState> = {};
   for (const [name, svc] of Object.entries(ctx.config.services)) {
     const cwd = path.join(ctx.current, svc.dir);
     if (!fs.existsSync(cwd)) throw new WtsError(`services.${name}.dir does not exist: ${cwd}`);
 
     const log = ctx.store.logPath(name);
-    fs.writeFileSync(log, `# wts ${new Date().toISOString()} ${cwd}> ${svc.cmd}\n`);
-    const child = spawn(process.execPath, [RUNNER, log, svc.cmd], { cwd, detached: true, windowsHide: true, stdio: "ignore" });
+    const env = envs[name] ?? {};
+    // Names only: values may hold secrets (e.g. a connection string).
+    const envNote = Object.keys(env).length > 0 ? `\n# wts env: ${Object.keys(env).join(", ")}` : "";
+    fs.writeFileSync(log, `# wts ${new Date().toISOString()} ${cwd}> ${svc.cmd}${envNote}\n`);
+    const child = spawn(process.execPath, [RUNNER, log, svc.cmd], { cwd, detached: true, windowsHide: true, stdio: "ignore", env: mergeEnv(process.env, env) });
     child.on("error", () => {}); // surfaced by the readiness check instead
     child.unref();
     if (!child.pid) throw new WtsError(`failed to start ${name}: ${svc.cmd}`);
