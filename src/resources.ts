@@ -7,7 +7,9 @@
 // {<resource>.NAME}; other lines are just output. A non-zero exit means "not created".
 import fs from "node:fs";
 import path from "node:path";
-import { ENV_NAME } from "./env.js";
+import type { Config } from "./config.js";
+import { ENV_NAME, parseTemplate } from "./env.js";
+import { WtsError } from "./errors.js";
 import { normPath } from "./owner.js";
 
 export interface ResourceRecord {
@@ -29,17 +31,44 @@ export function resourcesFile(storeDir: string): string {
   return path.join(storeDir, "resources.json");
 }
 
+/**
+ * Missing file: no resources yet. A file that is not valid JSON is never read as empty: the next
+ * write would forget every other worktree's resources, so wts stops and leaves the file as it is.
+ */
 export function readResourceMap(storeDir: string): ResourceMap {
+  const file = resourcesFile(storeDir);
+  let text: string;
   try {
-    return JSON.parse(fs.readFileSync(resourcesFile(storeDir), "utf8")) as ResourceMap;
-  } catch {
-    return {};
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new WtsError(`cannot read ${file}: ${(e as Error).message}`);
   }
+  let map: unknown;
+  try {
+    map = JSON.parse(text);
+  } catch (e) {
+    throw corrupt(file, (e as Error).message);
+  }
+  if (typeof map !== "object" || map === null || Array.isArray(map)) throw corrupt(file, "not a JSON object");
+  return map as ResourceMap;
 }
 
+function corrupt(file: string, why: string): WtsError {
+  return new WtsError(
+    `${file} is damaged (${why}). wts left it as it is: it lists the resources of every worktree, and ` +
+      "reading it as empty would forget them. Repair or restore it, then run the command again; " +
+      "delete it only when no worktree has a resource to keep (wts will then not drop them).",
+  );
+}
+
+/** Written to a temporary file and renamed over the old one, so a crash never leaves half a file. */
 export function writeResourceMap(storeDir: string, map: ResourceMap): void {
   const clean = Object.fromEntries(Object.entries(map).filter(([, recs]) => Object.keys(recs).length > 0));
-  fs.writeFileSync(resourcesFile(storeDir), JSON.stringify(clean, null, 2) + "\n");
+  const file = resourcesFile(storeDir);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + "\n");
+  fs.renameSync(tmp, file);
 }
 
 /** The key under which `worktree` is stored (paths match case- and slash-insensitively). */
@@ -68,6 +97,23 @@ export function parseValues(stdout: string): Record<string, string> {
     if (v) values[v.name] = v.value;
   }
   return values;
+}
+
+/**
+ * The keys of `resource` that wts.json uses: `{<resource>.<key>}` in a service's env or in the
+ * resource's own drop. A create that exits 0 without printing one of them did not really succeed.
+ */
+export function neededKeys(config: Pick<Config, "services" | "resources">, resource: string): string[] {
+  const templates = [config.resources[resource]?.drop ?? "", ...Object.values(config.services).flatMap((s) => Object.values(s.env ?? {}))];
+  const keys = new Set<string>();
+  for (const t of templates) {
+    for (const part of parseTemplate(t)) {
+      if (typeof part === "string") continue;
+      const dot = part.token.lastIndexOf(".");
+      if (dot > 0 && part.token.slice(0, dot) === resource) keys.add(part.token.slice(dot + 1));
+    }
+  }
+  return [...keys];
 }
 
 export interface PruneTarget {

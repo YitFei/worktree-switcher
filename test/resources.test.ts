@@ -4,10 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { parseConfig } from "../src/config.js";
 import { WtsError } from "../src/errors.js";
 import { Store } from "../src/state.js";
-import { liveSharer, parseValueLine, parseValues, pruneTargets, readResourceMap, recordsOf, type ResourceMap } from "../src/resources.js";
+import { liveSharer, neededKeys, parseValueLine, parseValues, pruneTargets, readResourceMap, recordsOf, type ResourceMap } from "../src/resources.js";
 import { ensureResources, prune, removeWorktree } from "../src/commands/resources.js";
 import { envCommand, serviceEnv, worktreeVars } from "../src/commands/env.js";
 import type { CtxWithConfig } from "../src/context.js";
@@ -277,4 +278,64 @@ test("remove --delete-worktree refuses a worktree with changes before stopping o
   assert.ok(!fs.existsSync(path.join(root, "made", "wt-d")), "dropped once git can delete the worktree");
   assert.ok(!fs.existsSync(wtD), "the git worktree is deleted");
   assert.deepEqual(readResourceMap(store.dir), {});
+});
+
+test("a damaged resources.json stops create, env and prune with a clear message and is left as it is", async () => {
+  const { root, a, b, ctx } = setup();
+  await quiet(() => ensureResources(ctx(b)));
+  const file = path.join(ctx(a).store.dir, "resources.json");
+  const whole = fs.readFileSync(file, "utf8");
+  assert.ok(!fs.readdirSync(ctx(a).store.dir).some((f) => f.endsWith(".tmp")), "the write leaves no temporary file");
+  const cut = whole.slice(0, Math.floor(whole.length / 2)); // a write cut short
+  fs.writeFileSync(file, cut);
+  const damaged = (e: unknown) => e instanceof WtsError && e.exitCode === 1 && e.message.includes(file) && /damaged.*left it as it is/s.test(e.message);
+  await assert.rejects(quiet(() => ensureResources(ctx(a))), damaged);
+  await assert.rejects(quiet(() => envCommand(ctx(a), "web", { dotenv: true })), damaged);
+  await assert.rejects(quiet(() => prune(ctx(a, [a]), { dryRun: false })), damaged);
+  assert.equal(fs.readFileSync(file, "utf8"), cut, "the file is untouched");
+  assert.deepEqual(creates(root), ["wt-b"], "no create ran for wt-a");
+  fs.writeFileSync(file, "[]");
+  await assert.rejects(quiet(() => ensureResources(ctx(a))), /not a JSON object/);
+});
+
+test("a lock file whose pid is not written yet is busy, not stale; an old empty one is stale", async () => {
+  const { root, a, ctx } = setup();
+  const lock = path.join(ctx(a).store.dir, "resources.lock");
+  fs.writeFileSync(lock, ""); // another wts has just created it and not yet written its pid
+  let done = false;
+  const run = quiet(() => ensureResources(ctx(a))).then((v) => ((done = true), v));
+  await sleep(1200);
+  assert.equal(done, false, "it waits");
+  assert.deepEqual(creates(root), [], "and does not create while the other wts holds the lock");
+  assert.ok(fs.existsSync(lock), "and does not delete the other wts's lock");
+  fs.rmSync(lock);
+  await run;
+  assert.equal(creates(root).length, 1);
+
+  const { root: root2, a: a2, ctx: ctx2 } = setup();
+  const lock2 = path.join(ctx2(a2).store.dir, "resources.lock");
+  fs.writeFileSync(lock2, "");
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock2, old, old); // left empty by a wts that died
+  await quiet(() => ensureResources(ctx2(a2)));
+  assert.equal(creates(root2).length, 1);
+  assert.ok(!fs.existsSync(lock2), "released after");
+});
+
+test("a create that exits 0 without a value wts.json uses fails: nothing recorded, the message names the key", async () => {
+  const { root, a, ctx } = setup();
+  assert.deepEqual(neededKeys(ctx(a).config, "box"), ["path", "token"]);
+  const config = parseConfig(JSON.stringify({ ...CONFIG, services: { web: { ...CONFIG.services.web, env: { URL: "{box.url}", DIR: "{box.path}" } } } }), "wts.json");
+  assert.deepEqual(neededKeys(config, "box"), ["path", "url"]);
+  const c = { ...ctx(a), config };
+  await assert.rejects(quiet(() => ensureResources(c)), (e: unknown) => {
+    assert.ok(e instanceof WtsError && e.exitCode === 1);
+    assert.match(e.message, /resources\.box\.create exited 0 but printed no url= line/);
+    assert.match(e.message, /it printed path, token/);
+    assert.match(e.message, /Nothing was recorded or started/);
+    return true;
+  });
+  assert.deepEqual(readResourceMap(c.store.dir), {}, "nothing recorded");
+  await assert.rejects(quiet(() => ensureResources(c)), /printed no url=/);
+  assert.equal(creates(root).length, 2, "create runs again on the next try");
 });
