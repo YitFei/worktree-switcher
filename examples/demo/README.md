@@ -63,10 +63,10 @@ Replace the root `wts.json` in each worktree with:
 wts watch                                    # terminal 1: the floating button + the proxy on 4173 / 4241
 
 cd ../wts-a && wts port                      # which ports wts-a should use, its env, and the commands
-cd ../wts-a/examples/demo && wts env api -- node api.cjs    # creates wts-a's folder, then listens on 4242
-cd ../wts-a/examples/demo && wts env web -- node web.cjs    # 4174, API_URL=http://localhost:4242/
-cd ../wts-b/examples/demo && wts env api -- node api.cjs    # 4243
-cd ../wts-b/examples/demo && wts env web -- node web.cjs    # 4175, API_URL=http://localhost:4243/
+cd ../wts-a && wts env api -- node api.cjs                    # creates wts-a's folder, then listens on 4242
+cd ../wts-a && wts env web -- node web.cjs                    # 4174, API_URL=http://localhost:4242/
+cd ../wts-b && wts env api -- node api.cjs                    # 4243
+cd ../wts-b && wts env web -- node web.cjs                    # 4175, API_URL=http://localhost:4243/
 
 cd ../wts-a && wts switch    # http://localhost:4173 shows wts-a — instantly, nothing stopped
 cd ../wts-b && wts switch    # refresh: wts-b; wts-a's servers keep running

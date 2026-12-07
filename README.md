@@ -325,9 +325,10 @@ proxy mode two worktrees get different values and can run (and be tested) at the
 - **Run mode:** wts sets the env when it starts the service. The log shows the variable names, not
   the values.
 - **Proxy mode:** start the server through `wts env <service> -- <command>`, which runs the command
-  with the env added. The start hint from `wts port` / `wts switch` already does this
-  (`cd frontend && wts env web -- npm run dev -- --port 5175 --strictPort`). `wts env` prints the
-  values; `wts env web --dotenv > .env.local` writes them for tools that read a file.
+  in the service's `dir` with the env added. The start hint from `wts port` / `wts switch` already
+  does this (`wts env web -- npm run dev -- --port 5175 --strictPort`), from anywhere in the
+  worktree, and works as it is in PowerShell, cmd and a POSIX shell. `wts env` prints the values;
+  `wts env web --dotenv > .env.local` writes them for tools that read a file.
 - A token that does not exist (`{api.url}`, a resource that is not in wts.json, a typo) is an error when wts.json is
   loaded, not silently left in the value. `{{` and `}}` are literal braces.
 - The service names `self` and `worktree` are reserved.
@@ -362,8 +363,14 @@ decides **when** your commands run and hands their output to the env; your own s
   output. A name printed twice keeps its last value. The values are kept per worktree in the repo's
   git folder (`.git/wts/resources.json`), **in plain text**: a connection string with a password
   is stored there as printed. They are not shown in logs, only their names.
-- **A failed `create`** (non-zero exit, or longer than `timeoutSec`) stops the start: nothing is
-  started and nothing is recorded, so the next start tries again.
+- **A failed `create`** (non-zero exit, longer than `timeoutSec`, or exit 0 without a value that
+  a service env or the `drop` uses, e.g. it printed `URL=` where wts.json says `{db.url}`) stops the
+  start: nothing is started and nothing is recorded, so the next start runs `create` again. Write
+  `create` so that a second run copes with what a failed one made.
+- **A damaged `resources.json`** (not valid JSON) stops every command that needs it, with the file's
+  path, and wts leaves it as it is: reading it as empty would forget every other worktree's
+  resources. Repair or restore it; wts writes it through a temporary file, so a crash mid-write
+  does not damage it.
 - **`drop`** runs on `wts remove` and `wts prune`, with `{worktree}` and this resource's own
   values. A failed `drop` is reported and kept: the worktree cannot start on a half-removed
   resource, and `wts prune` tries again.
@@ -400,7 +407,7 @@ decides **when** your commands run and hands their output to the env; your own s
 | `wts lock [--note "..."]` / `wts unlock` | Blocks other worktrees (and agents) from switching or stopping. |
 | `wts port [service]` | Proxy mode: this worktree's assigned port(s), start command and env. With a service name it prints just the number. |
 | `wts env [service] [--dotenv]` | The env wts.json gives each service in this worktree; with `--dotenv`, only the `NAME=value` lines of one service. |
-| `wts env <service> -- <command>` | Runs a command (through the shell) with that service's env added and exits with its exit code. Each argument reaches the program unchanged (`wts env api -- node -e "console.log(1)"`); a single quoted argument is run as a whole command line. |
+| `wts env <service> -- <command>` | Runs a command (through the shell, in the service's `dir`) with that service's env added and exits with its exit code. Each argument reaches the program unchanged (`wts env api -- node -e "console.log(1)"`); a single quoted argument is run as a whole command line. The `--` may be left out (PowerShell drops the first `--` before wts sees it): after the service name, the first word that is not a `wts env` option starts the command. |
 | `wts remove [worktree] [--delete-worktree] [--force]` | Stops a worktree's services, drops its resources, forgets its ports. `--delete-worktree` also deletes the git worktree. |
 | `wts prune [--dry-run]` | Drops the resources of worktrees that no longer exist and retries failed drops; forgets their ports. |
 | `wts watch [--auto\|--manual] [--delay 3] [--no-orca] [--ui float\|tray\|none]` | Shows the floating button, runs the proxy, and optionally auto-switches. |
