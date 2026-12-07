@@ -30,10 +30,27 @@ export interface ServiceConfig {
   env?: Record<string, string>;
 }
 
+/**
+ * Something a worktree needs of its own (a database, a folder, a queue): `create` runs once per
+ * worktree before its services first start, `drop` when the worktree is removed or pruned.
+ */
+export interface ResourceConfig {
+  /** Working directory of both commands, relative to the worktree root. */
+  dir: string;
+  /** Template; may use {worktree}. Its stdout lines NAME=value become {<resource>.NAME} (see resources.ts). */
+  create: string;
+  /** Template; may use {worktree} and this resource's own values, e.g. {db.url}. */
+  drop: string;
+  /** How long `create` or `drop` may run before wts stops it. */
+  timeoutSec: number;
+}
+
 export interface Config {
   mode: Mode;
   readyTimeoutSec: number;
   services: Record<string, ServiceConfig>;
+  /** Per-worktree resources, in the order their `create` runs (`drop` runs in reverse). */
+  resources: Record<string, ResourceConfig>;
 }
 
 export function loadConfig(worktree: string): Config {
@@ -95,7 +112,30 @@ export function parseConfig(text: string, source: string): Config {
     const envMap = env === undefined ? undefined : parseEnvMap(env) ?? fail(`services.${name}.env must be an object of NAME: "value" strings`);
     services[name] = { dir: dir as string, port: port as number, cmd: cmd as string, ...(range ? { targets: range } : {}), ...(envMap ? { env: envMap } : {}) };
   }
-  const scope = { services: Object.keys(services), self: true };
+  const resources: Record<string, ResourceConfig> = {};
+  if (obj.resources !== undefined && !isObject(obj.resources)) fail("resources must be an object");
+  for (const [name, res] of Object.entries((obj.resources ?? {}) as Record<string, unknown>)) {
+    const where = `resources.${name}`;
+    if (!ENV_NAME.test(name) || name === "self" || name === "worktree") fail(`${where}: a resource name is letters, digits and _ (not "self" or "worktree")`);
+    if (services[name]) fail(`${where}: a service has the same name; templates could not tell them apart`);
+    if (!isObject(res)) fail(`${where} must be an object with create and drop`);
+    const { dir = ".", create, drop, timeoutSec = 300 } = res as Record<string, unknown>;
+    if (typeof dir !== "string") fail(`${where}.dir must be a string`);
+    if (typeof timeoutSec !== "number" || timeoutSec <= 0) fail(`${where}.timeoutSec must be a positive number`);
+    for (const [key, cmd] of [["create", create], ["drop", drop]] as const) {
+      if (typeof cmd !== "string" || cmd.trim() === "") fail(`${where}.${key} must be a non-empty command`);
+      // create runs before any value exists; drop may use the values create printed.
+      const own = { services: [], resources: key === "drop" ? [name] : [], self: false };
+      try {
+        checkTemplate(cmd as string, own);
+      } catch (e) {
+        fail(`${where}.${key}: ${(e as Error).message} (${key} may use {worktree}${key === "drop" ? ` and {${name}.<value>}` : ""})`);
+      }
+    }
+    resources[name] = { dir: dir as string, create: create as string, drop: drop as string, timeoutSec: timeoutSec as number };
+  }
+
+  const scope = { services: Object.keys(services), resources: Object.keys(resources), self: true };
   for (const [name, svc] of Object.entries(services)) {
     for (const [key, template] of Object.entries(svc.env ?? {})) {
       try {
@@ -108,7 +148,7 @@ export function parseConfig(text: string, source: string): Config {
   for (const [name, r] of ranges) {
     for (const p of ports) if (inRange(p, r)) fail(`services.${name}.targets contains the fixed port ${p} of another service`);
   }
-  return { mode: mode as Mode, readyTimeoutSec: readyTimeoutSec as number, services };
+  return { mode: mode as Mode, readyTimeoutSec: readyTimeoutSec as number, services, resources };
 }
 
 function parseEnvMap(v: unknown): Record<string, string> | null {

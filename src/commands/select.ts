@@ -11,6 +11,7 @@ import { repoForwarder } from "../proxy.js";
 import { checkLock } from "../state.js";
 import { label, ports, type CtxWithConfig } from "../context.js";
 import { WtsError } from "../errors.js";
+import { resourceSummary } from "./resources.js";
 
 export interface SelectResult {
   mode: "proxy";
@@ -128,6 +129,8 @@ export async function proxyStatus(ctx: CtxWithConfig): Promise<void> {
   console.log(`selected: ${selected ? label(selected, ctx.current) : "none"}`);
   const proxy = await proxyState(ctx);
   console.log(`proxy:    ${proxy.running ? "running" : proxy.hints.join(NL + "          ")}`);
+  const resources = resourceSummary(ctx);
+  if (resources) console.log(`resources: ${resources}`);
   for (const m of mixedModes(ctx)) console.log(`warning:  ${m}`);
   for (const [name, svc] of Object.entries(ctx.config.services)) {
     console.log(`\n${name} :${svc.port}  (held by the proxy; worktrees run it on ${range(ctx, name)})`);
