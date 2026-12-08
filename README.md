@@ -391,9 +391,10 @@ decides **when** your commands run and hands their output to the env; your own s
   selection. The git worktree itself stays; `--delete-worktree` also runs `git worktree remove`,
   and first checks that git can: a worktree with changed or untracked files is refused before
   anything is stopped or dropped (unless `--force`).
-- `wts prune [--dry-run]` — for worktrees deleted without `wts remove` (e.g. from your editor or
-  with `git worktree remove`): runs their `drop` from the current worktree's copy of the scripts,
-  retries drops that failed before, and forgets ports of worktrees that are gone.
+- `wts prune [--yes]` — for worktrees deleted without `wts remove` (e.g. from your editor or
+  with `git worktree remove`): lists their resources, drops that failed before and ports of
+  worktrees that are gone, and changes nothing. With `--yes` it runs their `drop` from the current
+  worktree's copy of the scripts, retries the failed drops and forgets the ports.
 
 ## Commands
 
@@ -409,7 +410,7 @@ decides **when** your commands run and hands their output to the env; your own s
 | `wts env [service] [--dotenv]` | The env wts.json gives each service in this worktree; with `--dotenv`, only the `NAME=value` lines of one service. |
 | `wts env <service> -- <command>` | Runs a command (through the shell, in the service's `dir`) with that service's env added and exits with its exit code. Each argument reaches the program unchanged (`wts env api -- node -e "console.log(1)"`); a single quoted argument is run as a whole command line. The `--` may be left out (PowerShell drops the first `--` before wts sees it): after the service name, the first word that is not a `wts env` option starts the command. |
 | `wts remove [worktree] [--delete-worktree] [--force]` | Stops a worktree's services, drops its resources, forgets its ports. `--delete-worktree` also deletes the git worktree. |
-| `wts prune [--dry-run]` | Drops the resources of worktrees that no longer exist and retries failed drops; forgets their ports. |
+| `wts prune [--yes]` | Lists the resources of worktrees that no longer exist and failed drops; `--yes` drops them and forgets their ports. |
 | `wts watch [--auto\|--manual] [--delay 3] [--no-orca] [--ui float\|tray\|none]` | Shows the floating button, runs the proxy, and optionally auto-switches. |
 | `wts proxy` | Proxy mode: runs only the forwarder, without the button. |
 | `wts focus [path]` | Tells a running `wts watch` which worktree you are on (for editor integrations). |

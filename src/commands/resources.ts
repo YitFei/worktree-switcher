@@ -10,11 +10,13 @@ import { killTree, snapshot } from "../platform/win.js";
 import { kindOf, type ResourceKind } from "../config.js";
 import type { DropOptions, DropOutcome, ResourceDriver } from "../resource-driver.js";
 import { commandDriver } from "./resource-command.js";
+import { databaseDriver } from "../db/driver.js";
 import { discover } from "../discover.js";
 import { readPortMap, writePortMap } from "../ports.js";
 import {
   keyOf,
   liveSharer,
+  pendingDrop,
   pruneTargets,
   readResourceMap,
   recordsOf,
@@ -30,7 +32,7 @@ const LOCK_WAIT_MS = 15 * 60_000;
 const LOCK_GRACE_MS = 10_000;
 
 /** The driver of each resource kind. A kind without one loads from wts.json but cannot be created yet. */
-const DRIVERS: Partial<Record<ResourceKind, ResourceDriver>> = { command: commandDriver };
+const DRIVERS: Partial<Record<ResourceKind, ResourceDriver>> = { command: commandDriver, database: databaseDriver };
 
 function driverOf(kind: ResourceKind, name: string): ResourceDriver {
   const driver = DRIVERS[kind];
@@ -50,35 +52,59 @@ function driverOfRecord(rec: ResourceRecord, name: string): ResourceDriver {
 export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string, Record<string, string>>> {
   const names = Object.keys(ctx.config.resources);
   if (names.length === 0) return {};
-  const valuesOf = (map: ResourceMap) => Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).map(([n, r]) => [n, driverOfRecord(r, n).values(r)]));
-  const missing = (map: ResourceMap) => names.filter((n) => !recordsOf(map, ctx.current)[n]);
+  // Only the resources wts.json has: a template can use no other (load refuses an unknown token),
+  // and a database record of a resource wts.json dropped or renamed has no admin to compute its url.
+  // That record stays for `wts remove` / `wts prune`, which keep it until wts.json has it again.
+  const valuesOf = (map: ResourceMap) =>
+    Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).filter(([n]) => names.includes(n)).map(([n, r]) => [n, driverOfRecord(r, n).values(ctx, n, r)]));
+  // A record still "creating" is not there yet: another wts may be creating it (wait for the lock).
+  const missing = (map: ResourceMap) => names.filter((n) => !recordsOf(map, ctx.current)[n] || recordsOf(map, ctx.current)[n].phase === "creating");
 
   let map = readResourceMap(ctx.store.dir);
-  checkNotRemoving(ctx, map);
+  checkNotRemoving(ctx, map, false);
   if (missing(map).length === 0) return valuesOf(map);
 
   return withLock(ctx.store.dir, async () => {
     map = readResourceMap(ctx.store.dir); // another wts may have created them while we waited
-    checkNotRemoving(ctx, map);
+    checkNotRemoving(ctx, map, true);
     for (const name of missing(map)) {
       const res = ctx.config.resources[name];
       const driver = driverOf(kindOf(res), name);
-      const record = await driver.create(ctx, name, res);
       const key = keyOf(map, ctx.current);
-      map[key] = { ...(map[key] ?? {}), [name]: record };
-      writeResourceMap(ctx.store.dir, map); // at once: a later failure must not forget this one
-      console.error(`created ${name} (${driver.describe(record)})`);
+      // The only writer of resources.json: at once, so a later failure must not forget this one.
+      const record = (rec: ResourceRecord | null) => {
+        const recs = { ...(map[key] ?? {}) };
+        if (rec) recs[name] = rec;
+        else delete recs[name];
+        map[key] = recs;
+        writeResourceMap(ctx.store.dir, map);
+      };
+      const rec = await driver.create(ctx, name, res, record);
+      record(rec);
+      console.error(`created ${name} (${driver.describe(rec)})`);
     }
     return valuesOf(map);
   });
 }
 
-function checkNotRemoving(ctx: CtxWithConfig, map: ResourceMap): void {
-  const pending = Object.entries(recordsOf(map, ctx.current)).filter(([, r]) => r.removing);
-  if (pending.length > 0) {
-    const names = pending.map(([n]) => n).join(", ");
-    throw new WtsError(`${names} of this worktree could not be dropped by \`wts remove\` and is waiting for \`wts prune\`; run it first`);
+/**
+ * This worktree may not start while one of its records waits for a person or for `wts prune`.
+ * `underLock`: no create runs now, so a record still "creating" was left by a wts that died.
+ */
+function checkNotRemoving(ctx: CtxWithConfig, map: ResourceMap, underLock: boolean): void {
+  const recs = Object.entries(recordsOf(map, ctx.current));
+  const names = (pick: (r: ResourceRecord) => boolean) => recs.filter(([, r]) => pick(r)).map(([n]) => n).join(", ");
+  const refused = recs.filter(([, r]) => r.phase === "refused");
+  if (refused.length > 0) {
+    const [name, rec] = refused[0];
+    throw new WtsError(
+      `${names((r) => r.phase === "refused")} of this worktree: wts refused to drop it (${rec.dropError ?? "no reason recorded"}) and never will by itself; a person must look at ${driverOfRecord(rec, name).subject(name, rec)}. Once it is gone, \`wts prune --yes\` forgets the record.`,
+    );
   }
+  const removing = names((r) => Boolean(r.removing));
+  if (removing) throw new WtsError(`${removing} of this worktree could not be dropped by \`wts remove\` and is waiting for \`wts prune\`; run it first`);
+  const stale = underLock ? names((r) => r.phase === "creating") : "";
+  if (stale) throw new WtsError(`${stale} of this worktree was left half created by a wts that stopped; run \`wts prune --yes\` to drop it, then start again`);
 }
 
 /** One line for `wts status`: this worktree's resources and what waits for `wts prune`; null when wts.json has none. */
@@ -88,13 +114,16 @@ export function resourceSummary(ctx: CtxWithConfig): string | null {
   const pending = pruneTargets(map, ctx.worktrees).reduce((n, t) => n + t.resources.length, 0);
   if (names.length === 0 && pending === 0) return null;
   const mine = recordsOf(map, ctx.current);
-  const parts = names.map((n) => `${n} ${mine[n] ? (mine[n].removing ? "(drop failed)" : "(created)") : "(created on first start)"}`);
+  const state = (r: ResourceRecord) => (r.phase === "refused" ? "(drop refused)" : r.removing ? "(drop failed)" : r.phase === "creating" ? "(being created)" : "(created)");
+  const parts = names.map((n) => `${n} ${mine[n] ? state(mine[n]) : "(created on first start)"}`);
   return `${parts.join(", ") || "none"}${pending ? `; ${pending} waiting for \`wts prune\`` : ""}`;
 }
 
 export interface DropResult {
   dropped: string[];
   failed: { name: string; reason: string }[];
+  /** A guard refused: kept for a person, never retried as a drop. */
+  refused: { name: string; reason: string }[];
   /** Not dropped because a live worktree uses the same resource; forgotten for this worktree. */
   skipped: { name: string; sharedWith: string }[];
 }
@@ -106,14 +135,16 @@ export interface DropResult {
  * worktree uses too (same values or same drop command, see `liveSharer`) is not dropped: it is
  * forgotten for this worktree, with a warning.
  */
-export async function dropResources(ctx: CtxWithConfig, worktree: string, names: string[], opts: DropOptions = { force: false }): Promise<DropResult> {
+export async function dropResources(ctx: CtxWithConfig, worktree: string, names: string[], opts: DropOptions & { onlyPending?: boolean } = { force: false }): Promise<DropResult> {
   return withLock(ctx.store.dir, async () => {
     const map = readResourceMap(ctx.store.dir);
     const key = keyOf(map, worktree);
     const recs = map[key] ?? {};
-    const result: DropResult = { dropped: [], failed: [], skipped: [] };
+    const result: DropResult = { dropped: [], failed: [], refused: [], skipped: [] };
     for (const name of Object.keys(recs).filter((n) => names.includes(n)).reverse()) {
       const rec = recs[name];
+      // prune listed it before taking the lock: a create that was running then may have finished.
+      if (opts.onlyPending && !pendingDrop(rec)) continue;
       const sharer = liveSharer(map, worktree, name, ctx.worktrees, targetOf(ctx, name));
       if (sharer) {
         delete recs[name];
@@ -127,7 +158,7 @@ export async function dropResources(ctx: CtxWithConfig, worktree: string, names:
       }
       let outcome: DropOutcome;
       try {
-        outcome = await driverOfRecord(rec, name).drop(ctx, worktree, name, rec, opts);
+        outcome = await driverOfRecord(rec, name).drop(ctx, worktree, name, rec, { force: opts.force, refusedBefore: rec.phase === "refused" });
       } catch (e) {
         outcome = { failed: (e as Error).message };
       }
@@ -137,8 +168,8 @@ export async function dropResources(ctx: CtxWithConfig, worktree: string, names:
         console.log(`dropped ${name}`);
       } else if ("refused" in outcome) {
         recs[name] = { ...rec, phase: "refused", dropError: outcome.refused };
-        result.failed.push({ name, reason: outcome.refused });
-        console.error(`refused to drop ${name} (${outcome.refused})`);
+        result.refused.push({ name, reason: outcome.refused });
+        console.error(`refused to drop ${name}; it stays recorded for a person (\`wts prune\` lists it and never drops it)`);
       } else {
         recs[name] = { ...rec, removing: rec.removing ?? new Date().toISOString(), dropError: outcome.failed };
         result.failed.push({ name, reason: outcome.failed });
@@ -195,7 +226,7 @@ export async function removeWorktree(ctx: CtxWithConfig, target: string | undefi
   await stopServices(ctx, wt);
 
   const names = Object.keys(recordsOf(readResourceMap(ctx.store.dir), wt));
-  const result: DropResult = names.length > 0 ? await dropResources(ctx, wt, names, { force: opts.force }) : { dropped: [], failed: [], skipped: [] };
+  const result: DropResult = names.length > 0 ? await dropResources(ctx, wt, names, { force: opts.force }) : { dropped: [], failed: [], refused: [], skipped: [] };
 
   const portMap = readPortMap(ctx.store.dir);
   const portKey = Object.keys(portMap).find((k) => samePath(k, wt));
@@ -215,6 +246,9 @@ export async function removeWorktree(ctx: CtxWithConfig, target: string | undefi
     }
   }
 
+  if (result.refused.length > 0) {
+    throw new WtsError(`${result.refused.map((f) => f.name).join(", ")} was refused a drop by a guard; it stays recorded for a person, and wts never drops it`);
+  }
   if (result.failed.length > 0) {
     throw new WtsError(`${result.failed.map((f) => f.name).join(", ")} could not be dropped; it stays recorded and \`wts prune\` tries again`);
   }
@@ -276,11 +310,18 @@ function resolveWorktree(ctx: CtxWithConfig, target: string | undefined): string
 }
 
 export interface PruneOptions {
+  /** Drop what is listed. Without it prune only lists (decision 7c). */
+  yes: boolean;
+  /** `--dry-run`: list only, even with --yes. */
   dryRun: boolean;
 }
 
-/** `wts prune`: drop the resources of worktrees that no longer exist, and drops that failed before. */
+/**
+ * `wts prune`: list the resources of worktrees that no longer exist and those that wait for it
+ * (`pendingDrop`); with --yes, drop them. A refused record is listed for a person, never dropped.
+ */
 export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<void> {
+  const apply = opts.yes && !opts.dryRun;
   const map = readResourceMap(ctx.store.dir);
   const targets = pruneTargets(map, ctx.worktrees);
   const portMap = readPortMap(ctx.store.dir);
@@ -289,26 +330,44 @@ export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<voi
     console.log("nothing to prune");
     return;
   }
+  let toDrop = 0;
   for (const t of targets) {
-    const why = t.vanished ? " (worktree no longer exists)" : " (left by wts remove)";
-    const shared = t.resources.filter((n) => liveSharer(map, t.worktree, n, ctx.worktrees, targetOf(ctx, n)));
-    const drop = t.resources.filter((n) => !shared.includes(n));
-    if (drop.length) console.log(`${opts.dryRun ? "would drop" : "dropping"} ${drop.join(", ")} of ${t.worktree}${why}`);
-    if (shared.length) console.log(`${opts.dryRun ? "would keep" : "keeping"} ${shared.join(", ")} of ${t.worktree}${why}: another live worktree uses the same; only forgotten`);
+    const recs = recordsOf(map, t.worktree);
+    const why = t.vanished ? " (worktree no longer exists)" : "";
+    for (const n of t.resources) {
+      const rec = recs[n];
+      const subject = driverOfRecord(rec, n).subject(n, rec);
+      const reason = why || (rec.phase === "creating" ? " (left half created)" : " (left by wts remove)");
+      if (rec.phase === "refused") console.log(`refused ${subject} of ${t.worktree}: ${rec.dropError ?? "no reason recorded"} (needs a person)`);
+      else if (liveSharer(map, t.worktree, n, ctx.worktrees, targetOf(ctx, n))) console.log(`${apply ? "keeping" : "would keep"} ${subject} of ${t.worktree}${reason}: another live worktree uses the same; only forgotten`);
+      else {
+        toDrop++;
+        console.log(`${apply ? "dropping" : "would drop"} ${subject} of ${t.worktree}${reason}`);
+      }
+    }
   }
-  for (const k of stalePorts) console.log(`${opts.dryRun ? "would forget" : "forgetting"} the ports of ${k}`);
-  if (opts.dryRun) return;
+  for (const k of stalePorts) console.log(`${apply ? "forgetting" : "would forget"} the ports of ${k}`);
+  if (!apply) {
+    console.log(toDrop > 0 ? `nothing was dropped; run \`wts prune --yes\` to drop the ${toDrop} listed above` : "nothing was changed; run `wts prune --yes` to apply the list above");
+    return;
+  }
 
   const failed: string[] = [];
+  const refused: string[] = [];
   for (const t of targets) {
-    const r = await dropResources(ctx, t.worktree, t.resources);
+    const r = await dropResources(ctx, t.worktree, t.resources, { force: false, onlyPending: !t.vanished });
     failed.push(...r.failed.map((f) => `${f.name} of ${path.basename(t.worktree)}`));
+    refused.push(...r.refused.map((f) => `${f.name} of ${path.basename(t.worktree)}`));
   }
   if (stalePorts.length > 0) {
     for (const k of stalePorts) delete portMap[k];
     writePortMap(ctx.store.dir, portMap);
   }
-  if (failed.length > 0) throw new WtsError(`could not drop ${failed.join(", ")}; it stays recorded for the next \`wts prune\``);
+  const problems = [
+    ...(failed.length ? [`could not drop ${failed.join(", ")}; it stays recorded for the next \`wts prune --yes\``] : []),
+    ...(refused.length ? [`refused ${refused.join(", ")}: kept for a person, never dropped by wts`] : []),
+  ];
+  if (problems.length > 0) throw new WtsError(problems.join("; "));
   console.log("pruned");
 }
 

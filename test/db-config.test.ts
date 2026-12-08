@@ -89,13 +89,13 @@ test("neededKeys of a database resource come from the services' env only", () =>
   assert.deepEqual(neededKeys(c, "db").sort(), ["name", "url"]);
 });
 
-test("a database resource has no driver yet: the first start refuses and records nothing", async () => {
+test("a database type without a dialect: the first start refuses and records nothing", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wts-dbcfg-"));
   const store = new Store(path.join(root, "git-common"));
   const config = parseConfig(text(DB), "wts.json");
   await assert.rejects(ensureResources({ current: root, worktrees: [root], store, config }), (e: unknown) => {
     assert.ok(e instanceof WtsError);
-    assert.equal(e.message, "resources.db: database resources are not supported by this version of wts yet");
+    assert.equal(e.message, "resources.db: postgres databases are not supported by this version of wts yet");
     return true;
   });
   assert.equal(fs.existsSync(path.join(store.dir, "resources.json")), false);
