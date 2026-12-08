@@ -3,7 +3,7 @@
 // statements and the tool calls. Every statement goes to psql on stdin (never argv, never a
 // shell); the password only through PGPASSWORD in the tool's environment.
 import { WtsError } from "../errors.js";
-import { parseConnString, replaceDatabase } from "./conn-string.js";
+import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
 import type { Conn, ConnInfo, Dialect } from "./dialect.js";
 import { tools, type ToolCall } from "./run-tool.js";
 
@@ -12,15 +12,23 @@ const STATEMENT_TIMEOUT_SEC = 60;
 /** pg_dump waits this long for its ACCESS SHARE locks, so it fails fast behind a running migration (9). */
 const LOCK_WAIT_MS = 30_000;
 
-/** A quoted identifier: "name", with " doubled. */
+/**
+ * A quoted database name. Only the characters a database name may have in wts (isDatabaseName) are
+ * accepted, so there is nothing to escape; a quoted identifier never treats \ specially anyway.
+ */
 export function ident(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
+  if (!isDatabaseName(name)) throw new Error(`not a database name wts accepts (a-z, 0-9, _ $ . -): ${JSON.stringify(name)}`);
+  return `"${name}"`;
 }
 
-/** A quoted string literal: E'...' is never used, so only ' is doubled (standard_conforming_strings is on since 9.1). */
+/**
+ * A quoted string literal that means the same whatever standard_conforming_strings is (13d review
+ * M11): an E'...' string always processes backslash escapes, so both \ and ' are doubled. Control
+ * characters are refused: no value wts sends needs one (the marker is JSON, which escapes them).
+ */
 export function literal(text: string): string {
-  if (text.includes("\0")) throw new Error("a NUL character cannot be sent to postgres");
-  return `'${text.replace(/'/g, "''")}'`;
+  if (/[\x00-\x1f\x7f]/.test(text)) throw new Error("a control character cannot be sent to postgres in a value");
+  return `E'${text.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
 }
 
 /** The statements of the dialect, one function each, so they can be tested without a server. */

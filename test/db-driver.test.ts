@@ -387,7 +387,11 @@ test("G1 at drop (13b review M7): a role that can drop the source drops nothing;
 
 // ---- G4: hard refusals (no server call)------------------------------------------------------
 
+/** The 13d review's M11 input: with standard_conforming_strings off, the old literal() ran the second statement. */
+const M11_SOURCE = String.raw`x\'; SELECT 'INJECTED'; --`;
 const G4_CASES: [string, Partial<NonNullable<ResourceRecord["db"]>>, string, string | undefined][] = [
+  ["rule 0 (13d review M11), record source with SQL in it", { source: M11_SOURCE }, `its source name ${JSON.stringify(M11_SOURCE)} is not one wts accepts (a-z, 0-9, _ $ . -)`, undefined],
+  ["rule 0, record database with a quote in it", { database: 'app_feat_login"x' }, `its database name ${JSON.stringify('app_feat_login"x')} is not one wts accepts (a-z, 0-9, _ $ . -)`, undefined],
   ["rule 1, recorded source (0f): the current from names another database", { database: "app" }, "it is the source database (resources.db.from)", url("app", PW_FROM, "localhost", 5432, "crm")],
   ["rule 1, source in the current from", { database: "app_feat_login", source: "crm" }, "it is the source database (resources.db.from)", url("app", PW_FROM, "localhost", 5432, "app_feat_login")],
   ["rule 2, system database", { database: "postgres" }, "it is a system database of the server", undefined],

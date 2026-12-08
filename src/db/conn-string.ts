@@ -20,6 +20,11 @@ const HOST = /^(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|\[?[0-9A-Fa-f:.]+\]?|\.|\(
 /** A database name as wts may use it (folded into `name`, quoted in SQL). */
 const DATABASE = /^[A-Za-z0-9_$.-]+$/;
 
+/** A database name wts accepts anywhere: in a connection string, a record, or SQL. */
+export function isDatabaseName(name: unknown): name is string {
+  return typeof name === "string" && DATABASE.test(name);
+}
+
 const SERVER_KEYS = ["host", "server", "data source", "address", "addr", "network address"];
 const DATABASE_KEYS = ["database", "initial catalog", "dbname"];
 const USER_KEYS = ["username", "user", "user id", "userid", "uid"];

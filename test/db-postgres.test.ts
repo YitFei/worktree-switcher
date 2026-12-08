@@ -40,20 +40,23 @@ test("postgres is the registered dialect", () => {
   assert.deepEqual(postgres.systemDatabases, ["postgres", "template0", "template1"]);
 });
 
-test("quoting: identifiers double \", literals double ', NUL is refused", () => {
-  assert.equal(ident('a"b'), '"a""b"');
-  assert.equal(literal("it's C:\\wt"), "'it''s C:\\wt'");
-  assert.throws(() => literal("a\0b"), /NUL/);
+test("quoting (13d review M11): literals are E'...' with \\ and ' doubled; control characters and non-name identifiers are refused", () => {
+  assert.equal(ident("app_feat.1$-x"), '"app_feat.1$-x"');
+  for (const bad of ['a"b', "a\\b", "a b", "", "a;b"]) assert.throws(() => ident(bad), /not a database name wts accepts/, bad);
+  assert.equal(literal(String.raw`it's C:\wt`), String.raw`E'it''s C:\\wt'`);
+  // The reviewer's input: the backslash can no longer end the string early, whatever standard_conforming_strings is.
+  assert.equal(literal(String.raw`x\'; SELECT 'INJECTED'; --`), String.raw`E'x\\''; SELECT ''INJECTED''; --'`);
+  for (const bad of ["a\0b", "a\nb", "a\rb", "a\x1bb", "a\x7fb"]) assert.throws(() => literal(bad), /control character/, JSON.stringify(bad));
 });
 
 test("statement builders: exact SQL for each step", () => {
-  assert.equal(sql.exists("app_feat"), "SELECT 1 FROM pg_catalog.pg_database WHERE datname = 'app_feat';");
+  assert.equal(sql.exists("app_feat"), "SELECT 1 FROM pg_catalog.pg_database WHERE datname = E'app_feat';");
   assert.equal(sql.create("app_feat"), 'CREATE DATABASE "app_feat";');
-  assert.equal(sql.comment("app_feat", 'wts-owner:v1:{"x":"o\'k"}'), 'COMMENT ON DATABASE "app_feat" IS \'wts-owner:v1:{"x":"o\'\'k"}\';');
+  assert.equal(sql.comment("app_feat", 'wts-owner:v1:{"x":"o\'k"}'), 'COMMENT ON DATABASE "app_feat" IS E\'wts-owner:v1:{"x":"o\'\'k"}\';');
   assert.equal(sql.drop("app_feat", false), 'DROP DATABASE "app_feat";');
   assert.equal(sql.drop("app_feat", true), 'DROP DATABASE "app_feat" WITH (FORCE);');
-  assert.match(sql.readComment("app_feat"), /shobj_description\(oid, 'pg_database'\).*WHERE datname = 'app_feat';$/);
-  assert.match(sql.probe("app"), /rolsuper.*pg_has_role\(current_user, d\.datdba, 'MEMBER'\).*rolcreaterole.*WHERE d\.datname = 'app' AND r\.rolname = current_user;$/);
+  assert.match(sql.readComment("app_feat"), /shobj_description\(oid, 'pg_database'\).*WHERE datname = E'app_feat';$/);
+  assert.match(sql.probe("app"), /rolsuper.*pg_has_role\(current_user, d\.datdba, 'MEMBER'\).*rolcreaterole.*WHERE d\.datname = E'app' AND r\.rolname = current_user;$/);
   // The dialect never alters, revokes or changes an owner; it drops only through sql.drop.
   for (const s of [sql.exists("x"), sql.create("x"), sql.comment("x", "m"), sql.readComment("x"), sql.probe("x"), sql.serverVersion()]) {
     assert.doesNotMatch(s, /\b(DROP|ALTER|REVOKE|OWNER)\b/i, s);

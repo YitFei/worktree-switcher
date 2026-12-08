@@ -3,6 +3,7 @@
 // each has a test that fails when that line is removed.
 import path from "node:path";
 import { samePath } from "../owner.js";
+import { isDatabaseName } from "./conn-string.js";
 import { dockerSources, type ConnInfo, type Dialect } from "./dialect.js";
 
 /** `{worktree}` in a database name: the folder name, lower case, anything outside a-z 0-9 _ becomes _. */
@@ -39,6 +40,11 @@ const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 /** G4: refusals that need no server. Checked at create (2a) and again at drop (3b). */
 export function hardRefusal(t: DbTarget, d: Dialect, i: HardRefusalInput): string | null {
+  // Before anything reaches SQL (13d review M11): resources.json may be edited, and its names are
+  // quoted into statements (the G1 probe at drop runs before the marker check).
+  for (const [what, name] of [["database", t.database], ["source", t.source]] as const) {
+    if (!isDatabaseName(name)) return `its ${what} name ${JSON.stringify(name)} is not one wts accepts (a-z, 0-9, _ $ . -)`; // guard:G4.0
+  }
   if (eq(t.database, t.source) || (i.currentSource !== undefined && eq(t.database, i.currentSource))) return `it is the source database (${i.where}.from)`; // guard:G4.1
   if (d.systemDatabases.includes(t.database.toLowerCase())) return "it is a system database of the server"; // guard:G4.2
   if (!t.database.includes(foldWorktree(t.worktree))) return `its name does not contain the worktree part "${foldWorktree(t.worktree)}"`; // guard:G4.3
