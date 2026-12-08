@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { WtsError } from "./errors.js";
@@ -30,6 +31,22 @@ export class Store {
   constructor(gitCommonDir: string) {
     this.dir = path.join(gitCommonDir, "wts");
     fs.mkdirSync(path.join(this.dir, "logs"), { recursive: true });
+  }
+
+  /**
+   * This store's random id, created once in `id`. Database copies carry it in their ownership
+   * marker, so a second clone of the same repo (another store) never drops this one's copies.
+   */
+  id(): string {
+    const file = path.join(this.dir, "id");
+    try {
+      fs.writeFileSync(file, randomBytes(8).toString("hex") + "\n", { flag: "wx" });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    const id = fs.readFileSync(file, "utf8").trim();
+    if (!/^[0-9a-f]{16}$/.test(id)) throw new WtsError(`${file} is damaged (expected 16 hex characters); wts will not guess the id its database copies carry`);
+    return id;
   }
 
   logPath(service: string): string {

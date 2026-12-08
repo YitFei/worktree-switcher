@@ -190,8 +190,18 @@ export function liveSharer(
 }
 
 /**
+ * A record that waits for `wts prune` even though its worktree lives: a drop that failed
+ * (`removing`), a drop a guard refused (phase `refused`: listed, never dropped), or a create that
+ * never finished (phase `creating`; under the resource lock no create runs, so it is left by a wts
+ * that died and counts as removing).
+ */
+export function pendingDrop(rec: ResourceRecord): boolean {
+  return Boolean(rec.removing) || rec.phase === "refused" || rec.phase === "creating";
+}
+
+/**
  * What `wts prune` must drop: every resource of a worktree that no longer exists, and every
- * resource whose drop failed during `wts remove` (marked `removing`).
+ * resource of a live worktree that waits for it (`pendingDrop`).
  */
 export function pruneTargets(map: ResourceMap, worktrees: string[]): PruneTarget[] {
   const alive = new Set(worktrees.map(normPath));
@@ -199,7 +209,7 @@ export function pruneTargets(map: ResourceMap, worktrees: string[]): PruneTarget
   for (const [worktree, recs] of Object.entries(map)) {
     const vanished = !alive.has(normPath(worktree));
     const resources = Object.entries(recs)
-      .filter(([, r]) => vanished || r.removing)
+      .filter(([, r]) => vanished || pendingDrop(r))
       .map(([name]) => name);
     if (resources.length > 0) out.push({ worktree, resources, vanished });
   }

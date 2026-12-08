@@ -11,10 +11,12 @@ src/
   config.ts         wts.json: parse and validate (mode, services, port ranges, env templates, resources)
   env.ts            templates ({worktree}, {self.port}, {<service>.port}, {<resource>.<key>}): parse, check, render
   resources.ts      per-worktree resources: resources.json, the NAME=value contract of `create`, prune targets
-  resource-driver.ts  the one interface every resource kind implements (create, drop, values, describe, target)
+  resource-driver.ts  the one interface every resource kind implements (create, drop, values, describe, subject, target)
+  db/               database resources: driver (the skeleton: steps, write-ahead, rollback), guards (G2-G6,
+                    marker), dialect (the per-type interface, DIALECTS), env-ref (env:NAME), redact
   context.ts        loadContext: current worktree, the repo's worktrees, the Store; remembers the repo
   git.ts            git rev-parse / worktree list
-  state.ts          Store (<git-common-dir>/wts/): state.json, lock.json, logs; checkLock
+  state.ts          Store (<git-common-dir>/wts/): state.json, lock.json, logs, id; checkLock
   owner.ts          which worktree a process belongs to; describe what holds a port
   runner.ts         the detached process that runs one service command and writes its log
   discover.ts       proxy mode: find each worktree's servers inside the `targets` ranges
@@ -162,8 +164,15 @@ wts runs the project's own `create` and `drop` commands; it never knows what a r
 by the wts.json entry when creating (`kindOf`: no `type` = `command`) and by the record's `kind` when
 dropping (no `kind` = `command`, so older `resources.json` files keep working). The command driver
 (`commands/resource-command.ts`) runs the project's commands as described below. wts.json already
-accepts typed resources (`"type": "postgres" | "mssql" | "mysql"`, validated at load time), but this
-version has no driver for them yet: their first create stops with "not supported by this version".
+accepts typed resources (`"type": "postgres" | "mssql" | "mysql"`, validated at load time). The
+database driver (`db/driver.ts`) is one skeleton for every type: the steps in order, every guard
+(`db/guards.ts`), the write-ahead record and the rollback. Each type plugs in a `Dialect`
+(`db/dialect.ts`); none is registered yet, so a typed resource's first create stops with "postgres
+databases are not supported by this version of wts yet". Connection strings come only from
+`env:NAME` (`db/env-ref.ts`: the process environment, then the saved user environment on Windows),
+are never stored, and every message about a database passes through `redact()` (`db/redact.ts`).
+The driver records through the flow's create-time hook (`record`), so the flow stays the only
+writer of `resources.json`.
 
 - **Create.** `worktreeVars` (used by `wts switch`/`restart` in run mode, `wts env`, `wts port`
   and the MCP tools) calls `ensureResources`: for each resource in wts.json without a record for
@@ -183,8 +192,10 @@ version has no driver for them yet: their first create stops with "not supported
 - **Drop.** `dropResources` runs in reverse creation order with the `drop` from the current
   wts.json (or the one recorded at create time, when wts.json no longer has the resource), in the
   resource's `dir` of that worktree, or of the current worktree when the folder is gone. Success
-  forgets the record; failure keeps it, marked `removing` with the reason. A worktree with a
-  `removing` record refuses to start until `wts prune` succeeds.
+  forgets the record; failure keeps it, marked `removing` with the reason. A guard's refusal keeps
+  it as phase `refused`: it is listed by prune and never dropped, and once the resource is gone
+  `wts prune --yes` forgets it. A worktree with a `removing` or `refused` record, or a `creating`
+  record left by a wts that died (seen under the resource lock), refuses to start.
 - **`wts remove`** stops the worktree's services (run mode: the owned process trees; proxy mode:
   the servers discovered for it, and its selection), drops its resources, deletes its `ports.json`
   entry, and with `--delete-worktree` runs `git worktree remove` (refused for the main checkout
@@ -194,9 +205,12 @@ version has no driver for them yet: their first create stops with "not supported
   whose record of the same resource has the same values or renders the same `drop` command. If
   one does, the drop is skipped with a warning and the record is only forgotten for this path,
   since records are keyed by path while names usually come from `{worktree}`, the folder name.
-- **`wts prune`** (`pruneTargets`, pure) drops every record of a worktree that `git worktree
-  list` no longer shows, retries `removing` records, and deletes `ports.json` entries of
-  worktrees that are gone.
+- **`wts prune`** (`pruneTargets`, pure) lists every record of a worktree that `git worktree
+  list` no longer shows and every `pendingDrop` record (`removing`, `refused`, `creating`), and the
+  `ports.json` entries of worktrees that are gone. It changes nothing without `--yes`
+  (`--dry-run` is an alias of leaving it out). With `--yes` it drops them (refused ones only when
+  they are gone, then it forgets them) and forgets the ports. Under the lock it skips a live
+  worktree's record that no longer waits (a create that finished meanwhile).
 
 ### The forwarder (`proxy.ts`)
 

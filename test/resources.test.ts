@@ -164,9 +164,9 @@ test("remove drops the resources and forgets them; a failed drop waits for prune
   // The worktree cannot start on a resource that is half removed.
   await assert.rejects(quiet(() => ensureResources(ctx(a))), /waiting for `wts prune`/);
 
-  await assert.rejects(quiet(() => prune(ctx(a), { dryRun: false })), /could not drop box of wt-a/);
+  await assert.rejects(quiet(() => prune(ctx(a), { yes: true, dryRun: false })), /could not drop box of wt-a/);
   fs.rmSync(path.join(root, "fail-drop"));
-  await quiet(() => prune(ctx(a), { dryRun: false }));
+  await quiet(() => prune(ctx(a), { yes: true, dryRun: false }));
   assert.deepEqual(readResourceMap(ctx(a).store.dir), {});
   assert.ok(!fs.existsSync(path.join(root, "made", "wt-a")));
 });
@@ -178,10 +178,10 @@ test("prune drops the resources of a worktree that no longer exists, from anothe
   fs.writeFileSync(path.join(ctx(a).store.dir, "ports.json"), JSON.stringify({ [a]: { web: 47912 }, [b]: { web: 47913 } }));
   fs.rmSync(b, { recursive: true, force: true }); // deleted without wts remove
 
-  await quiet(() => prune(ctx(a, [a]), { dryRun: true }));
+  await quiet(() => prune(ctx(a, [a]), { yes: false, dryRun: true }));
   assert.ok(fs.existsSync(path.join(root, "made", "wt-b")), "dry run drops nothing");
 
-  await quiet(() => prune(ctx(a, [a]), { dryRun: false }));
+  await quiet(() => prune(ctx(a, [a]), { yes: true, dryRun: false }));
   assert.ok(!fs.existsSync(path.join(root, "made", "wt-b")), "drop ran from wt-a's copy of the script");
   assert.ok(fs.existsSync(path.join(root, "made", "wt-a")), "the live worktree keeps its resource");
   assert.deepEqual(Object.keys(readResourceMap(ctx(a).store.dir)), [a]);
@@ -236,10 +236,10 @@ test("prune does not drop a resource that a live worktree with the same folder n
   console.log = (m: string) => lines.push(m);
   console.error = (m: string) => warnings.push(m);
   try {
-    await prune(ctx(newC, [newC]), { dryRun: true });
+    await prune(ctx(newC, [newC]), { yes: false, dryRun: true });
     assert.ok(lines.some((l) => /^would keep box of .*old.wt-c .*another live worktree uses the same/.test(l)), lines.join(" | "));
     assert.ok(!lines.some((l) => /would drop/.test(l)), lines.join(" | "));
-    await prune(ctx(newC, [newC]), { dryRun: false });
+    await prune(ctx(newC, [newC]), { yes: true, dryRun: false });
   } finally {
     Object.assign(console, saved);
   }
@@ -291,7 +291,7 @@ test("a damaged resources.json stops create, env and prune with a clear message 
   const damaged = (e: unknown) => e instanceof WtsError && e.exitCode === 1 && e.message.includes(file) && /damaged.*left it as it is/s.test(e.message);
   await assert.rejects(quiet(() => ensureResources(ctx(a))), damaged);
   await assert.rejects(quiet(() => envCommand(ctx(a), "web", { dotenv: true })), damaged);
-  await assert.rejects(quiet(() => prune(ctx(a, [a]), { dryRun: false })), damaged);
+  await assert.rejects(quiet(() => prune(ctx(a, [a]), { yes: true, dryRun: false })), damaged);
   assert.equal(fs.readFileSync(file, "utf8"), cut, "the file is untouched");
   assert.deepEqual(creates(root), ["wt-b"], "no create ran for wt-a");
   fs.writeFileSync(file, "[]");

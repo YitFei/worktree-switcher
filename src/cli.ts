@@ -35,8 +35,8 @@ Usage (run inside any worktree that has a wts.json):
   wts remove [worktree] [--delete-worktree] [--force]
                                  done with a worktree: stop its services, run its resources' drop,
                                  forget its ports; --delete-worktree also runs git worktree remove
-  wts prune [--dry-run]          drop the resources of worktrees that no longer exist (and drops
-                                 that failed before), forget their ports
+  wts prune [--yes]              list the resources of worktrees that no longer exist (and drops
+                                 that failed before); --yes drops them and forgets their ports
   wts logs [service] [-n 50] [-f]
   wts lock [--note "..."] [--force]
   wts unlock [--force]
@@ -83,6 +83,7 @@ async function main(all: string[]): Promise<void> {
       overwrite: { type: "boolean", default: false },
       uninstall: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
+      yes: { type: "boolean", default: false },
       "no-mcp": { type: "boolean", default: false },
       "no-hook": { type: "boolean", default: false },
       dotenv: { type: "boolean", default: false },
@@ -161,7 +162,7 @@ async function main(all: string[]): Promise<void> {
     case "remove":
       return removeWorktree(loadContextWithConfig(cwd), arg, { force: values.force, deleteWorktree: values["delete-worktree"] });
     case "prune":
-      return prune(loadContextWithConfig(cwd), { dryRun: values["dry-run"] });
+      return prune(loadContextWithConfig(cwd), { yes: values.yes, dryRun: values["dry-run"] });
     case "env":
       return envCommand(loadContextWithConfig(cwd), arg, { dotenv: values.dotenv, run: rest });
     case "init": {

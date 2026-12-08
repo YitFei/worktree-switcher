@@ -10,7 +10,19 @@ import type { ResourceRecord } from "./resources.js";
 export interface DropOptions {
   /** `wts remove --force`: the driver may end what still uses the resource. */
   force: boolean;
+  /**
+   * The record was refused before (phase "refused"): never drop it. The driver only checks
+   * whether the resource is gone (then null: the record is forgotten) and else refuses again.
+   */
+  refusedBefore?: boolean;
 }
+
+/**
+ * The create-time record hook: the flow writes `rec` as this worktree's record of the resource at
+ * once, under the resource lock (null forgets it). A driver records through it (for example the
+ * write-ahead "creating" phase) and never writes resources.json itself.
+ */
+export type RecordHook = (rec: ResourceRecord | null) => void;
 
 /**
  * null: dropped (or already gone). `failed`: the drop did not happen and may be retried by `wts
@@ -23,15 +35,18 @@ export interface ResourceDriver {
   kind: ResourceKind;
   /**
    * Create `name` for `ctx.current` from its wts.json entry and return the record to keep. Throws
-   * a WtsError when it was not created; nothing that needs its values may start then.
+   * a WtsError when it was not created; nothing that needs its values may start then. What it
+   * recorded through `record` before throwing stays (null: nothing).
    */
-  create(ctx: CtxWithConfig, name: string, cfg: ResourceConfig): Promise<ResourceRecord>;
+  create(ctx: CtxWithConfig, name: string, cfg: ResourceConfig, record: RecordHook): Promise<ResourceRecord>;
   /** Drop `name` of `worktree` as recorded in `rec`. Prints its own progress; never throws for a failed drop. */
   drop(ctx: CtxWithConfig, worktree: string, name: string, rec: ResourceRecord, opts: DropOptions): Promise<DropOutcome>;
   /** The values `{<name>.<key>}` renders to for this record. */
   values(rec: ResourceRecord): Record<string, string>;
   /** A short description of the record, e.g. "values: path, token". */
   describe(rec: ResourceRecord): string;
+  /** What `wts prune` lists for the record, e.g. "db app_feat (postgres, localhost:5432)". */
+  subject(name: string, rec: ResourceRecord): string;
   /**
    * What a drop of `rec` for `worktree` would act on (for a command resource, the drop command as
    * rendered). Two records with the same target are the same resource (liveSharer). May throw

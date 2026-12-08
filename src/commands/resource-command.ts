@@ -62,6 +62,8 @@ export const commandDriver: ResourceDriver = {
 
   values: (rec) => rec.values,
 
+  subject: (name) => name,
+
   describe(rec) {
     const keys = Object.keys(rec.values);
     return keys.length ? `values: ${keys.join(", ")}` : "it printed no NAME=value lines";

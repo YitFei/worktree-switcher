@@ -9,6 +9,14 @@
   - The `ResourceDriver` interface lives in `src/resource-driver.ts`. The command driver is in `src/commands/resource-command.ts`, moved from the old code with no change in behavior.
   - The flow in `src/commands/resources.ts` picks the driver through the `DRIVERS` table.
   - A typed resource loads, but its first create refuses with "database resources are not supported by this version of wts yet" and records nothing.
+- **13b is built** (PR link in the next section once opened; branch `YitFei/bobtail`):
+  - `src/db/driver.ts`: the database driver, registered as `database` in `DRIVERS`. Create: 2a checks (env vars, parse, name length, G4, G5, tools, G1 probe when `guard: "server"`, G2), 2b write-ahead `creating` record, 2c create + marker, 2d snapshot, 2e marker read back, 2f guarded rollback (dropped: record forgotten; drop failed: `removing`; refused: `refused`). Drop: G4, G5, then exists (gone: forget), refused-before (never drop), G3 marker, drop.
+  - `src/db/guards.ts` (G3-G5, name folding), `src/db/dialect.ts` (the `Dialect` interface, `DIALECTS` registry, `docker port` lookup), `src/db/env-ref.ts` (`env:NAME`: process env, then HKCU\Environment), `src/db/redact.ts`.
+  - `Store.id()`: `.git/wts/id`, 16 hex characters, created once.
+  - Review M1: `ResourceDriver.create` takes a `record(rec | null)` hook; the flow is still the only writer of `resources.json`.
+  - Review M2: `pendingDrop` (`removing`, `refused`, `creating`) feeds `pruneTargets`; `checkNotRemoving` blocks on `refused` always and on `creating` under the lock; a refused record is dropped never, only forgotten once gone (`DropOptions.refusedBefore`).
+  - `wts prune` lists only; `--yes` drops (decision 7c, command resources too); `--dry-run` stays as an alias of no `--yes`.
+  - No dialect is registered: a typed resource's first create stops with "postgres databases are not supported by this version of wts yet". The fake dialect lives in `test/db-driver.test.ts` only.
 - Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
 - The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
@@ -17,12 +25,11 @@
 Build in the order of the slices (README section 13), each about 200 lines with its own proof:
 
 1. 13a: done (PR #6).
-2. 13b, which must also do the following:
-   - Register `database: <driver>` in `DRIVERS` in `src/commands/resources.ts`.
-   - Add a create-time record hook to `ResourceDriver.create`, for example a `record(rec)` callback that the flow writes under the lock, for the write-ahead `creating` phase. The flow must stay the only writer of `resources.json`: no second writer in the driver (review M1).
-   - Make `checkNotRemoving` and `pruneTargets` read `phase`. A `refused` record must block the start and be listed by prune (never dropped), and a `creating` record with no live lock holder counts as removing (README section 10). `dropResources` already records `phase: "refused"`, but nothing reads it yet (review M2). The "waiting for wts prune" message must change for a refusal.
-   - Check the length limit of the database name (63 / 64 / 128) at create time, since it depends on the worktree.
-   - Then 13b's own scope: database skeleton with a fake dialect (write-ahead phases, rollback, guards G2-G6, store id, `redact()`, `prune --yes`, `env:NAME` resolver).
+2. 13b: done (see above). What 13d must know:
+   - A dialect is one object in `DIALECTS` (`src/db/dialect.ts`); the driver calls only its methods. Error messages may carry the connection string: the driver redacts them, but a dialect must still never put a password on argv.
+   - mssql writes its marker after RESTORE (README 6c); the skeleton writes it before the snapshot. 13h needs a dialect flag or a second marker step for that.
+   - G5's container check uses `docker port <c> <dockerPort>/tcp`; not yet run against a real container (13d proves it).
+   - `values()` throws when the admin variable is not set (the url is computed when rendered).
 3. 13c: `wts init --db` = `wts db add` (one function), MCP `wts_init` fields. Can run beside 13b once 13a is in.
 4. 13d: postgres dialect (host and docker).
 5. 13e: `wts db setup` frame and the postgres statement builder.
@@ -39,6 +46,14 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 - Whether the layer-3 agent hook is built is outside this repo (decision 7e).
 
 ## Decisions made
+
+13b (reversible; details in the 13b PR "Decisions made"):
+- A record refused once is never dropped by wts again, even when every guard passes later; prune and remove only check whether it is gone, then forget it (`refusedBefore`).
+- G4 rule 4 at drop uses the current wts.json template only while wts.json still has the resource as a database resource; G4 rule 5 at drop compares the current admin connection with the recorded server.
+- `DropResult` gained `refused`; `wts remove` fails (exit 1) with a refusal message when a guard refused.
+- `wts prune` prints one line per resource (not one per worktree), with the driver's new `subject()`.
+- In `ensureResources`, a `creating` record counts as missing outside the lock (wait for a live create), and as removing under it.
+
 
 All in [README.md](README.md) sections 7 and 8: 7a-7e approved 2026-12-07, 7f-7l and 8a-8c approved with revision 3 on 2026-12-08.
 
