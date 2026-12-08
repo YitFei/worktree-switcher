@@ -111,13 +111,15 @@ test("8a row 3: `wts db add T` is `wts init --db T`, byte for byte; without --mo
   assert.ok(viaInit.stdout.includes(`note: set ${FROM} before the first start`));
 
   // Written: the same file and the same output (the path is the only difference between two repos).
+  // The path as wts prints it (git's own form: on CI the temp folder is an 8.3 short name).
   const a = repo(), b = repo();
+  const fileA = proposeInit(a, "run").file, fileB = proposeInit(b, "run").file;
   const wa = cli(a, ["init", "--mode", "run", "--db", "postgres", ...flags, "--write"]);
   const wb = cli(b, ["db", "add", "postgres", "--mode", "run", ...flags, "--write"]);
   assert.equal(wa.status, 0, wa.stderr);
-  assert.equal(wb.stdout.replaceAll(b, a), wa.stdout);
+  assert.equal(wb.stdout.replaceAll(fileB, fileA), wa.stdout);
   assert.equal(fs.readFileSync(path.join(b, "wts.json"), "utf8"), fs.readFileSync(path.join(a, "wts.json"), "utf8"));
-  assert.ok(wa.stdout.endsWith(`wrote ${path.join(a, "wts.json")}\nnext, once per machine: wts db setup\n`));
+  assert.ok(wa.stdout.endsWith(`wrote ${fileA}\nnext, once per machine: wts db setup\n`));
 
   const noMode = cli(dir, ["db", "add", "postgres", ...flags]);
   const initNoMode = cli(dir, ["init"]);
@@ -134,7 +136,7 @@ test("8a row 4: wts.json exists, `wts init --mode M` is today's: proposal, writi
   assert.equal(p.exists, true);
   assert.throws(() => writeInit(p, { overwrite: false }), /already exists; pass overwrite to replace it/);
   const r = cli(dir, ["init", "--mode", "run"]);
-  assert.ok(r.stdout.endsWith(`(${path.join(dir, "wts.json")} exists; --write --overwrite to replace it)\n`));
+  assert.ok(r.stdout.endsWith(`(${p.file} exists; --write --overwrite to replace it)\n`));
   assert.equal(fs.readFileSync(path.join(dir, "wts.json"), "utf8"), before);
 });
 
