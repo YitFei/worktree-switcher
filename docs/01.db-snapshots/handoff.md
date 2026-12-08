@@ -25,6 +25,13 @@
   - `writeInit(p, { overwrite })`: a database proposal on an existing wts.json writes without `--overwrite`; after it the CLI prints `next, once per machine: wts db setup`, MCP tells the agent to ask the user to run it in a terminal.
   - Tests: `test/db-add.test.ts`.
   - Review B1 fixed ([review-2026-12-08-13c.md](review-2026-12-08-13c.md)): `sourceOf()` takes host, port and database only from an unambiguous parse (URI: the whole string and the part after its last `@` must agree; key=value: quoted values, no repeated key, no stray segment) and each field must pass a strict pattern. Anything else is "unreadable": no name default, no container lookup, and a note that names only the variable. Not a redactor: the secret is never read into a field, so 13b's `redact()` is not duplicated.
+- **13d is built** ([PR #9](https://github.com/YitFei/worktree-switcher/pull/9), draft):
+  - `src/db/postgres.ts`: the postgres dialect, registered in `DIALECTS`. Statement builders in `sql` (exists, create, `COMMENT ON DATABASE` marker, marker read with `shobj_description`, drop with optional `WITH (FORCE)`, the G1 probe), `ident`/`literal` quoting, `probeVerdict` (superuser; owner or member of the owner's role; CREATEROLE before 16). Every statement goes to `psql -X -f -` on stdin; the password only in `PGPASSWORD`. Snapshot: `pg_dump -Fc --no-owner --no-privileges --lock-wait-timeout=30000` piped into `pg_restore --no-owner --no-privileges --single-transaction --exit-on-error`. `checkTools`: psql, pg_dump, pg_restore present, pg_dump major >= server major.
+  - Docker mode: the same tools inside the container (`docker exec -i -e PGPASSWORD <c> ...`, `-h 127.0.0.1 -p dockerPort`), so nothing is installed on the host.
+  - `src/db/run-tool.ts`: `tools.run` / `tools.pipe`, spawn without a shell, timeout with `killTree`; replaced by tests.
+  - `src/db/conn-string.ts`: the one connection-string parser (`parseConnString`, `replaceDatabase` for `{db.url}`). 13c's `sourceOf` now calls it (handoff open item closed); its strict-parse rules are unchanged, and a repeated user or password key now also makes the string unreadable.
+  - 13b review M7 done: with `guard: "server"`, the G1 probe also runs before every drop (after the gone / refused-before checks, before the marker). A role that can drop the source makes the drop `failed` (record kept, `wts prune --yes` retries), not `refused` (see Decisions made).
+  - Real run on 2026-12-08 against the local `insighthub-postgres-1` (postgres 16.13), docker mode only, throwaway `wts_src_<id>` and `wts_t13d_*_<id>` roles: create, remove, prune, every refusal, checksum unchanged, cleanup to zero. Output in PR #9.
 - Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
 - The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
@@ -36,11 +43,11 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 2. 13b: done (PR #8). What 13d must know:
    - A dialect is one object in `DIALECTS` (`src/db/dialect.ts`); the driver calls only its methods. Error messages may carry the connection string: the driver redacts them, but a dialect must still never put a password on argv.
    - mssql writes its marker after RESTORE (README 6c); the skeleton writes it before the snapshot. 13h needs a dialect flag or a second marker step for that.
-   - G5's container check uses `docker port <c> <dockerPort>/tcp`; not yet run against a real container (13d proves it).
+   - G5's container check uses `docker port <c> <dockerPort>/tcp`; proven against a real container in 13d's run (a port it does not publish is refused).
    - `values()` throws when the admin variable is not set (the url is computed when rendered).
-   - 13b known limits from the review (not fixed): M1 with `from` not set at drop, G4 rule 1 checks only the recorded source (G3 and G1 still hold); M2 a create whose rollback was refused says "stays recorded for `wts prune`" instead of "needs a person"; M5 `Store.id()` creates a new id at drop when `.git/wts/id` is missing, so every copy is then refused (safe, needs a person); M6 `redact()` regex shows the part of a URI password after an `@`, and a `Password=` value after a space (exact resolved secrets are masked first). M7 there is no G1 probe at drop: when both wts.json `admin` and the record name the source owner's variable, the drop runs as the owner (G4 and G3 still hold); the probe at drop is planned with 13d, owner's call; M8 renaming the admin variable in wts.json (same value) makes every existing copy refused, so each needs a person (restore the old name before removing them).
+   - 13b known limits from the review (not fixed): M1 with `from` not set at drop, G4 rule 1 checks only the recorded source (G3 and G1 still hold); M2 a create whose rollback was refused says "stays recorded for `wts prune`" instead of "needs a person"; M5 `Store.id()` creates a new id at drop when `.git/wts/id` is missing, so every copy is then refused (safe, needs a person); M6 `redact()` regex shows the part of a URI password after an `@`, and a `Password=` value after a space (exact resolved secrets are masked first). M7 (done in 13d: the G1 probe runs at drop too); M8 renaming the admin variable in wts.json (same value) makes every existing copy refused, so each needs a person (restore the old name before removing them).
 3. 13c: built (see above). Container detection was tested with fake `docker ps` output only; no real container run on the build machine (Docker was not running).
-4. 13d: postgres dialect (host and docker).
+4. 13d: built (see above). Host mode is unit-tested only: this machine has no postgres client tools on PATH. 13f's CI job runs host mode on ubuntu.
 5. 13e: `wts db setup` frame and the postgres statement builder.
 6. 13f: CI `db` job on ubuntu with a postgres service, POSIX `killTree`. Changes CI, so it needs the owner's explicit OK.
 7. 13g (mysql) and 13h (mssql), in parallel after 13f.
@@ -50,13 +57,18 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 
 ## Open items
 
-- 13c known limits from the review (not fixed): M1 `wts init` without `--mode` outside a git repo now says "not inside a git worktree" (exit 1) instead of the mode refusal; M2 container detection tested on fake `docker ps` output only (13d's real run should cover one detected container); M3 `wts db add postgres --db mysql` ignores `--db` instead of refusing it.
+- 13d known limits (not fixed):
+  - A refused record retried by `wts prune --yes` nests its reason each time ("refused before (refused before (...))"): 13b's `refusedBefore` message wraps the stored `dropError`. Cosmetic; seen in 13d's real run.
+  - G5.3's message lists a port twice when docker publishes it on IPv4 and IPv6 ("published on 5432, 5432"). Cosmetic.
+  - `tools.pipe` timeout kills the local `docker exec`; the pg_dump inside the container may run on until it notices the closed pipe (inferred).
+  - Host mode and the client/server version check ran only against stubbed tools (no host client tools on this machine).
+  - The G1 probe flags CREATEROLE only before postgres 16 (inferred: postgres 16 changed CREATEROLE so it no longer grants membership in any role; recalled, not checked against the docs or a 15 server here).
+- 13c known limits from the review (not fixed): M1 `wts init` without `--mode` outside a git repo now says "not inside a git worktree" (exit 1) instead of the mode refusal; M2 container detection tested on fake `docker ps` output only (13d: `listContainers` + `findContainer` on this machine's real `docker ps` found `insighthub-postgres-1` for localhost:5432 and `bnp_mysql` for localhost:7500 with inner port 3306; read-only, output in PR #9); M3 `wts db add postgres --db mysql` ignores `--db` instead of refusing it.
 - Key=value with an unquoted `;` followed by `Database=` inside a password (and no real `Database` key) is read the way the format defines it (as a database), so that fragment could become the proposed name. ADO.NET reads it the same way; quoting the value avoids it.
 
-- 13c and 13b both need a connection-string parser. 13c added a minimal `sourceOf()` in `src/db/add.ts` (host, port, database only, for the proposal). When 13d adds the dialect parser, `sourceOf` should call it instead of keeping a second one.
 - 13c's `wts db add` refuses any other `wts db` subcommand; 13e adds `setup` to the same `case "db"` in `cli.ts`.
 
-- Whether `npm ci` on Linux refuses the root package because of `"os": ["win32"]` (unknown; 13d checks first).
+- Whether `npm ci` on Linux refuses the root package because of `"os": ["win32"]`: inferred no. `npm ci --os=linux --dry-run` (npm 10.9.3) passed on Windows; that only simulates the platform, so 13f's first CI run settles it.
 - MySQL facts not verified (README 9c).
 - Whether the layer-3 agent hook is built is outside this repo (decision 7e).
 
@@ -70,6 +82,14 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 - `DropResult` gained `refused`; `wts remove` fails (exit 1) with a refusal message when a guard refused.
 - `wts prune` prints one line per resource (not one per worktree), with the driver's new `subject()`.
 - In `ensureResources`, a `creating` record counts as missing outside the lock (wait for a live create), and as removing under it.
+
+13d (reversible; details in PR #9 "Decisions made"):
+- G1 at drop (M7) gives `failed`, not `refused`: the copy's ownership is not in question, only the role; once the admin role is fixed, `wts prune --yes` drops it. A refused record would need a person forever.
+- One connection-string parser for every type (`conn-string.ts`), used by 13c's `sourceOf` and the dialect, so there is no second parser.
+- Statements go to psql on stdin, never `-c`, so no SQL quoting passes through Windows argv rules.
+- The maintenance database for statements is the admin string's own database, or `postgres` when that is the target.
+- `pg_dump --lock-wait-timeout` is 30 s (the design says "fail fast"; no value was given).
+- The G1 probe also flags CREATEROLE on servers before 16 (a CREATEROLE role could join the owner's role there).
 
 13c (reversible; details in the 13c PR "Decisions made"):
 - No `--name` and no `--from` value to propose one: the step leaves `name` out, so the section 8 error "resources.db.name must contain {worktree}" is the refusal (no extra message).
