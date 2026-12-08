@@ -32,6 +32,12 @@
   - `src/db/conn-string.ts`: the one connection-string parser (`parseConnString`, `replaceDatabase` for `{db.url}`). 13c's `sourceOf` now calls it (handoff open item closed); its strict-parse rules are unchanged, and a repeated user or password key now also makes the string unreadable.
   - 13b review M7 done: with `guard: "server"`, the G1 probe also runs before every drop (after the gone / refused-before checks, before the marker). A role that can drop the source makes the drop `failed` (record kept, `wts prune --yes` retries), not `refused` (see Decisions made).
   - Real run on 2026-12-08 against the local `insighthub-postgres-1` (postgres 16.13), docker mode only, throwaway `wts_src_<id>` and `wts_t13d_*_<id>` roles: create, remove, prune, every refusal, checksum unchanged, cleanup to zero. Output in PR #9.
+- **13e is built** ([PR #10](https://github.com/YitFei/worktree-switcher/pull/10), draft):
+  - `wts db setup [--resource KEY] [--superuser-env NAME] [--print-sql] [--no-save-env]` in `src/commands/db.ts`: `planDbSetup` (8b1: config and env only, no connection; no wts.json or no typed resource gives `NO_DATABASE`, the 8b1 text word for word) and `applyDbSetup` (G5 on the source's server, 8b2 tools, 8b3 superuser, 8b4 steps, 8b5 save, 8b6 G1 probe as the role, 8b7 warnings). Both return lines and print nothing; `cli.ts` prints. `superuserFrom`: `--superuser-env` reads only the process environment, else a hidden prompt on a terminal, else "pass --superuser-env NAME, set only for this command".
+  - The dialect gains an optional `setup` (`DialectSetup` in `dialect.ts`): `toolVersions`, `inspect` (read-only as the superuser), `plan` (pure builder), `execute`, `warnings`, `printSql`. Postgres: `setupSql`, `pgSetupState`, `pgSetupPlan`, `pgSetupWarnings`, `pgPrintSql` in `postgres.ts`; the probe at 8b6 is the same `canDropSource` create runs. The superuser session gets the same `PGOPTIONS` pin (search_path, role=none) and UTF8 as every pg tool, and runs through the same `tools.run` / docker target.
+  - `src/db/scram.ts`: the SCRAM-SHA-256 verifier (7i), checked against the RFC 7677 example; `scramMatches` lets a second run say "unchanged" for the password. `replaceCredentials` in `conn-string.ts` builds the role's connection from `from`; `envSources.saveUserEnv` (`env-ref.ts`) writes it to HKCU through PowerShell, value on stdin.
+  - 13d review M14: `wts prune --forget-refused` forgets refused records only, with no server or docker call and nothing dropped; the start refusal and the prune list name it. M15: `isLocalDockerEndpoint` accepts only `unix:///<path>` not starting with `/` and without `\`.
+  - Real run on 2026-12-08 against `insighthub-postgres-1` (docker mode), throwaway `wts_src_<id>`, role `wts_wts_src_<id>`, variable `WTS13E_ADMIN_<id>`: setup twice (second all "unchanged"), `--print-sql`, a password-checked login over the container's network address (right password reads the source, wrong one refused), G1 as the role, create and remove a copy, cleanup to the same role and database lists as before and the variable gone. Output in PR #10.
 - Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
 - The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
@@ -48,7 +54,10 @@ Build in the order of the slices (README section 13), each about 200 lines with 
    - 13b known limits from the review (not fixed): M1 with `from` not set at drop, G4 rule 1 checks only the recorded source (G3 and G1 still hold); M2 a create whose rollback was refused says "stays recorded for `wts prune`" instead of "needs a person"; M5 `Store.id()` creates a new id at drop when `.git/wts/id` is missing, so every copy is then refused (safe, needs a person); M6 `redact()` regex shows the part of a URI password after an `@`, and a `Password=` value after a space (exact resolved secrets are masked first). M7 (done in 13d: the G1 probe runs at drop too); M8 renaming the admin variable in wts.json (same value) makes every existing copy refused, so each needs a person (restore the old name before removing them).
 3. 13c: built (see above). Container detection was tested with fake `docker ps` output only; no real container run on the build machine (Docker was not running).
 4. 13d: built (see above). Host mode is unit-tested only: this machine has no postgres client tools on PATH. 13f's CI job runs host mode on ubuntu.
-5. 13e: `wts db setup` frame and the postgres statement builder.
+5. 13e: built (see above). What 13f-13h must know:
+   - CI runs `wts db setup --superuser-env WTS_CI_SUPERUSER --no-save-env` with the admin variable set in the job env; setup then sets the role's password from that variable.
+   - mysql and mssql add a `setup` object to their dialect; the flow, the report, the G8 static test pattern (`test/db-setup.test.ts`) and the 8b1 refusals are shared.
+   - The verifier and `docker exec -e PGPASSWORD` with a password the server checks are proven (the run logged in over the container's network address, where `pg_hba.conf` asks for scram-sha-256). wts's own calls still connect to 127.0.0.1, which the image trusts, so a password-checked run of wts itself is 13f's (its CI postgres service is reached over the network).
 6. 13f: CI `db` job on ubuntu with a postgres service, POSIX `killTree`. Changes CI, so it needs the owner's explicit OK.
 7. 13g (mysql) and 13h (mssql), in parallel after 13f.
 8. 13i: README "Database snapshots" and "Hardening" sections, CHANGELOG entry for decision 7c (`prune` needs `--yes`). Note for 13i (decision 7m): say that the source is treated as trusted development data and its functions run as the restricted role while copying, and that `guard: "wts"` no longer allows a superuser admin at create.
@@ -56,6 +65,14 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 13a, 13b, 13d, 13e and 13f share one branch, each depending on the one before.
 
 ## Open items
+
+- 13e known limits (not fixed):
+  - The superuser prompt (hidden password, raw mode) is not unit-tested and was not used in the real run (`--superuser-env` was); try it once by hand in a terminal.
+  - `--print-sql` needs no superuser and so cannot know the role's current state: it prints every statement with the condition it runs under, not the exact list a run would execute.
+  - Setup checks tools are present (8b2) but not `pg_dump` major >= server major; create still checks that (host mode only matters).
+  - Saving to the user environment is Windows only; elsewhere setup refuses and says to set the variable and pass `--no-save-env`.
+  - In the real run the pg_dump client was found in the container, so 8b2's host-mode install hint ran only in unit tests.
+  - The `GRANT CONNECT` step runs only when the role may not connect to the source (checked with `has_database_privilege`, and for a new role whether PUBLIC has CONNECT through `aclcontains`); the PUBLIC branch was not exercised on a server with CONNECT revoked.
 
 - 13d known limits (not fixed):
   - A refused record retried by `wts prune --yes` nests its reason each time ("refused before (refused before (...))"): 13b's `refusedBefore` message wraps the stored `dropError`. Cosmetic; seen in 13d's real run.
@@ -65,9 +82,9 @@ Build in the order of the slices (README section 13), each about 200 lines with 
   - The G1 probe flags CREATEROLE only before postgres 16 (inferred: postgres 16 changed CREATEROLE so it no longer grants membership in any role; recalled, not checked against the docs or a 15 server here). The 13d review checked the 16 case of a CREATEROLE role that created the owner role: the probe catches it.
   - Review M12: under `guard: "server"`, when the recorded source no longer exists, the G1 probe at drop throws ("source database ... not found"), the drop is `failed`, and every `wts prune --yes` retry fails the same way, so copies of a removed source cannot be dropped by wts. Fail-safe (nothing is dropped wrongly). A possible fix: a missing source cannot be dropped, so the drop may go on to the marker check.
   - B4/B5/M13 real run (2026-12-08, `insighthub-postgres-1`): docker mode only. Host mode's `PGOPTIONS` pin is unit-tested (`toolEnv`), not run against a server (no host client tools). B5 was shown with a fake remote context in a temporary `DOCKER_CONFIG`, not a real remote engine.
-  - G5.4 binds a copy to its container ID, so a container that is recreated (for example `docker compose down` and `up`, the same volume) makes every existing copy in it refused: each then needs a person (`wts prune` lists it, never drops it). Safe, and a cost of binding to the container; a person can drop such a copy by hand after checking it.
+  - G5.4 binds a copy to its container ID, so a container that is recreated (for example `docker compose down` and `up`, the same volume) makes every existing copy in it refused: each then needs a person (`wts prune` lists it, never drops it). Safe, and a cost of binding to the container; a person can drop such a copy by hand after checking it, then `wts prune --forget-refused` forgets the record (13e, review M14).
   - B5/B8/B7/B6 real run (2026-12-08, `insighthub-postgres-1`): only one Docker engine on this machine, so "another engine" was shown with a record carrying another engine ID, not a second daemon; the remote pipe was refused before docker dialed it. The B6 restore ran as a restricted throwaway role (CREATEDB, `pg_read_all_data`); that the CHECK function runs as that role is shown by an insert into the copy, not by capturing its NOTICE during the restore.
-  - `PGPASSWORD` delivery in docker mode is not proven: the container trusts connections from 127.0.0.1, so the server never asked for a password in the real run. The argv (`docker exec -e PGPASSWORD`) is unit-tested; 13e/13f cover a password-checked run.
+  - `PGPASSWORD` delivery in docker mode is not proven: the container trusts connections from 127.0.0.1, so the server never asked for a password in the real run. The argv (`docker exec -e PGPASSWORD`) is unit-tested; 13e proved the same delivery with a checked password outside wts (see Next steps, 13e); 13f runs wts itself against a password-checked server.
 - 13c known limits from the review (not fixed): M1 `wts init` without `--mode` outside a git repo now says "not inside a git worktree" (exit 1) instead of the mode refusal; M2 container detection tested on fake `docker ps` output only (13d: `listContainers` + `findContainer` on this machine's real `docker ps` found `insighthub-postgres-1` for localhost:5432 and `bnp_mysql` for localhost:7500 with inner port 3306; read-only, output in PR #9); M3 `wts db add postgres --db mysql` ignores `--db` instead of refusing it.
 - Key=value with an unquoted `;` followed by `Database=` inside a password (and no real `Database` key) is read the way the format defines it (as a database), so that fragment could become the proposed name. ADO.NET reads it the same way; quoting the value avoids it.
 
@@ -87,6 +104,15 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 - `DropResult` gained `refused`; `wts remove` fails (exit 1) with a refusal message when a guard refused.
 - `wts prune` prints one line per resource (not one per worktree), with the driver's new `subject()`.
 - In `ensureResources`, a `creating` record counts as missing outside the lock (wait for a live create), and as removing under it.
+
+13e (reversible; details in PR #10 "Decisions made"):
+- M14: an explicit `wts prune --forget-refused` (forgets refused records only, never with `--yes`, no server call) instead of letting prune check existence in a container that is not the recorded one. It needs a person's command, and wts never talks to an unbound container.
+- `--print-sql` runs nothing and needs no superuser: it prints every statement with its condition, so a person can read the SQL before giving a superuser password.
+- `--superuser-env NAME` reads only the process environment, never the saved user environment, so a superuser string saved by accident is not picked up.
+- The superuser string must point at the `from` server (host and port); its database is ignored and setup connects to the source (row security is read there).
+- An existing role is refused (G8 rule 4) when it is a superuser, owns the source or is a member of its owner's role, has CREATEROLE before 16 (as the G1 probe), or is a member of `pg_read_all_data` without inheriting it; setup never revokes.
+- A generated password is 32 random bytes in base64url, so it needs no quoting in a URI or a Key=Value string.
+- CHANGELOG lines for `wts db setup` and `--forget-refused` are left to 13i with the rest of the feature, as in 13a-13d.
 
 13d (reversible; details in PR #9 "Decisions made"):
 - G1 at drop (M7) gives `failed`, not `refused`: the copy's ownership is not in question, only the role; once the admin role is fixed, `wts prune --yes` drops it. A refused record would need a person forever.
