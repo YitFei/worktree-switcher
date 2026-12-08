@@ -103,7 +103,9 @@ node -e '
   if (!db.docker || hostdb.docker) throw new Error("db must be docker mode and hostdb host mode");
   if (!/^env:/.test(db.from) || !/^env:/.test(db.admin)) throw new Error("connection strings must be env:NAME");
   if (c.services.api.env.DATABASE_URL !== "{db.url}" || c.services.api.env.HOST_DATABASE_URL !== "{hostdb.url}") throw new Error("env wiring");'
-git -c user.name=ci -c user.email=ci@example.invalid commit -qam "wts.json" && ok "wts.json: db (docker), hostdb (host), env refs only"
+git add wts.json
+git -c user.name=ci -c user.email=ci@example.invalid commit -qm "wts.json"
+ok "wts.json: db (docker), hostdb (host), env refs only; committed so worktrees get it"
 
 step "13e B9 attack: an admin variable naming an existing role setup did not create is refused, role unchanged"
 expect_fail "setup with the admin variable naming the source owner" "role app already exists and was not created by wts db setup" \
