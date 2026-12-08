@@ -106,7 +106,8 @@ test("payloads: each literal is refused (non-ASCII) or ends exactly where litera
 
 test("B3: a worktree path with a CJK character before \\' goes into the marker as ASCII; the COMMENT is safe in every encoding and the marker reads back", () => {
   for (const ch of ["表", "ー", "功", "ü", "😀"]) {
-    const worktree = String.raw`C:\wt\${ch}\'; SELECT 4242 AS injected; --`;
+    const worktree = "C:\\wt\\" + ch + String.raw`\'; SELECT 4242 AS injected; --`;
+    assert.ok(worktree.includes(ch) && worktree.includes(String.raw`\'`), worktree);
     const marker = { wts: "s1", worktree, database: "app_feat", source: "app", created: "2026-12-08T00:00:00.000Z" };
     const text = formatMarker(marker);
     assert.match(text, /^[\x20-\x7e]+$/, `the marker for ${ch} is plain ASCII`);
