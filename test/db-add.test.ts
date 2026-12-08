@@ -281,3 +281,72 @@ test("container detection (7g) and the source of a connection string", () => {
   const host = proposeInit(dir, { mode: "run", db: opts({}), facts: { fromValue: PG.fromValue, containers: [] } });
   assert.ok(host.notes.includes("no running container publishes localhost:5432: host mode (needs pg_dump, pg_restore and psql on PATH)"));
 });
+
+// Review B1: the --from variable holds a password. No part of it may reach any output or wts.json,
+// whether the value parses or not. Each SEKn below is a piece of a password.
+const LEAKS: { value: string; secrets: string[]; readable: boolean }[] = [
+  { value: "host=localhost port=5432 dbname=app user=app password=SEK1", secrets: ["SEK1"], readable: false }, // libpq keyword/value: not an accepted form
+  { value: "postgresql://app:SEK12/SEK2@localhost:5432/app", secrets: ["SEK12", "SEK2"], readable: false }, // unencoded / in the password
+  { value: "postgresql://app:SEKA@SEKB/SEKC?SEKD#SEKE@localhost:5432/app", secrets: ["SEKA", "SEKB", "SEKC", "SEKD", "SEKE"], readable: false },
+  { value: "postgresql://localhost:5432/app?password=SEKF@SEKG", secrets: ["SEKF", "SEKG"], readable: false }, // @ in a query password
+  { value: "Port=5432;Database=app;User Id=u;Password=SEK3", secrets: ["SEK3"], readable: false }, // no host
+  { value: "Host=localhost;Database=app;Password=SEKH;SEKI", secrets: ["SEKH", "SEKI"], readable: false }, // unquoted ; in the password
+  { value: 'Host=localhost;Database=app;Password="SEKJ;Database=SEKK"', secrets: ["SEKJ", "SEKK"], readable: true }, // quoted: valid
+  { value: "postgresql://app:SEKL%40SEKM%2FSEKN%3FSEKO%23@localhost:5432/app", secrets: ["SEKL", "SEKM", "SEKN", "SEKO"], readable: true }, // encoded: valid
+];
+
+test("B1: no part of the --from value's password reaches the CLI output or the written wts.json", () => {
+  for (const { value, secrets, readable } of LEAKS) {
+    for (const extra of [[], ["--name", "x_{worktree}", "--write"]]) {
+      const dir = repo();
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "wts-dbadd-home-"));
+      const env: NodeJS.ProcessEnv = { ...process.env, USERPROFILE: home, HOME: home, [FROM]: value };
+      const r = spawnSync(process.execPath, [CLI, "init", "--mode", "run", "--db", "postgres", "--from", `env:${FROM}`, ...extra], { cwd: dir, env, encoding: "utf8" });
+      const file = path.join(dir, "wts.json");
+      const written = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+      const all = (r.stdout + r.stderr + written).toLowerCase();
+      for (const s of secrets) {
+        assert.ok(!all.includes(s.toLowerCase()), `${s} leaked from ${FROM} (${extra.join(" ") || "no --name"})`);
+      }
+      if (extra.length === 0) {
+        if (readable) assert.ok(r.stdout.includes('"name": "app_{worktree}"'), r.stdout + r.stderr);
+        else assert.equal(r.stderr, 'wts: wts.json: resources.db.name must contain {worktree}, e.g. "app_{worktree}"\n');
+      } else {
+        assert.equal(r.status, 0, r.stderr);
+        assert.ok(written.includes('"name": "x_{worktree}"'));
+        assert.equal(r.stdout.includes(`could not read the server and database from ${FROM}`), !readable, r.stdout);
+      }
+    }
+  }
+});
+
+test("B1: no part of the password reaches the MCP wts_init result or the written wts.json", async () => {
+  const saved = process.env[FROM];
+  for (const { value, secrets } of LEAKS) {
+    const dir = repo();
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await createServer(dir).connect(a);
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(b);
+    process.env[FROM] = value;
+    const outputs: string[] = [];
+    for (const args of [{}, { name: "x_{worktree}", write: true }]) {
+      const res = await client.callTool({ name: "wts_init", arguments: { mode: "run", db: "postgres", from: `env:${FROM}`, ...args } });
+      outputs.push(JSON.stringify(res));
+    }
+    const file = path.join(dir, "wts.json");
+    outputs.push(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+    for (const s of secrets) for (const o of outputs) assert.ok(!o.toLowerCase().includes(s.toLowerCase()), `${s} leaked through MCP`);
+    await client.close();
+  }
+  if (saved === undefined) delete process.env[FROM];
+  else process.env[FROM] = saved;
+});
+
+test("B1: sourceOf takes a field only from an unambiguous parse", () => {
+  for (const { value, readable } of LEAKS) assert.equal(sourceOf("postgres", value) !== undefined, readable, value);
+  assert.deepEqual(sourceOf("postgres", "postgresql://app:p%40ss@localhost/app"), { host: "localhost", port: 5432, database: "app" });
+  assert.deepEqual(sourceOf("mssql", "Server=tcp:localhost,1433;Database=Shop;Password='it''s;x'"), { host: "localhost", port: 1433, database: "Shop" });
+  assert.equal(sourceOf("postgres", "Host=localhost;Host=other;Database=app"), undefined, "a key given twice");
+  assert.equal(sourceOf("postgres", "Host=localhost;Database=app;Port=x"), undefined);
+});

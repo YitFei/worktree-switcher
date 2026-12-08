@@ -16,6 +16,7 @@
   - `formatConfig` prints `resources` like `services` (one line per entry) and keeps the key order; today's init output is byte-identical to main (checked against a build of `dc9e6d5`).
   - `writeInit(p, { overwrite })`: a database proposal on an existing wts.json writes without `--overwrite`; after it the CLI prints `next, once per machine: wts db setup`, MCP tells the agent to ask the user to run it in a terminal.
   - Tests: `test/db-add.test.ts`.
+  - Review B1 fixed ([review-2026-12-08-13c.md](review-2026-12-08-13c.md)): `sourceOf()` takes host, port and database only from an unambiguous parse (URI: the whole string and the part after its last `@` must agree; key=value: quoted values, no repeated key, no stray segment) and each field must pass a strict pattern. Anything else is "unreadable": no name default, no container lookup, and a note that names only the variable. Not a redactor: the secret is never read into a field, so 13b's `redact()` is not duplicated.
 - Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
 - The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
@@ -40,6 +41,9 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 13a, 13b, 13d, 13e and 13f share one branch, each depending on the one before.
 
 ## Open items
+
+- 13c known limits from the review (not fixed): M1 `wts init` without `--mode` outside a git repo now says "not inside a git worktree" (exit 1) instead of the mode refusal; M2 container detection tested on fake `docker ps` output only (13d's real run should cover one detected container); M3 `wts db add postgres --db mysql` ignores `--db` instead of refusing it.
+- Key=value with an unquoted `;` followed by `Database=` inside a password (and no real `Database` key) is read the way the format defines it (as a database), so that fragment could become the proposed name. ADO.NET reads it the same way; quoting the value avoids it.
 
 - 13c and 13b both need a connection-string parser. 13c added a minimal `sourceOf()` in `src/db/add.ts` (host, port, database only, for the proposal). When 13d adds the dialect parser, `sourceOf` should call it instead of keeping a second one.
 - 13c's `wts db add` refuses any other `wts db` subcommand; 13e adds `setup` to the same `case "db"` in `cli.ts`.

@@ -121,6 +121,10 @@ export function addDatabase(candidate: Record<string, unknown>, db: DbOptions, f
 
   const source = type && facts.fromValue ? sourceOf(type, facts.fromValue) : undefined;
   if (fromVar && facts.fromValue === undefined) notes.push(`set ${fromVar} before the first start`);
+  // Never a fragment of the value: it holds a password. Only the variable's name is shown.
+  if (fromVar && type && facts.fromValue !== undefined && !source) {
+    notes.push(`could not read the server and database from ${fromVar} (accepted: a URI, or Key=Value pairs separated by ;); pass --name, and --docker if the server runs in a container`);
+  }
 
   const res: Record<string, unknown> = { type: db.type, from: db.from };
   const name = db.name ?? (source?.database ? `${fold(source.database)}_{worktree}` : undefined);
@@ -186,30 +190,101 @@ export function fold(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9_]/g, "_");
 }
 
-/** Server, port and database of a connection string (URI or key=value). Only what the proposal needs. */
-export function sourceOf(type: DbType, conn: string): { host: string; port: number; database: string } | undefined {
+/** A host name or IP address: nothing a password could hide in (no spaces, @, /, :, ;, = ...). */
+const HOST = /^(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|\[?[0-9A-Fa-f:.]+\]?|\.|\(local\))$/;
+/** A database name as the proposal may use it (folded into `name`). */
+const DATABASE = /^[A-Za-z0-9_$.-]+$/;
+
+export interface Source {
+  host: string;
+  port: number;
+  database: string;
+}
+
+/**
+ * Server, port and database of a connection string, for the proposal only (a name and a container).
+ * The value holds a password, so only these three fields are taken, and only when the parse is
+ * unambiguous and each field passes a strict pattern; otherwise undefined, and the caller shows no
+ * part of the value. Accepted forms are design section 9's: a URI, or Key=Value pairs separated
+ * by ; (values may be quoted with " or ', doubled inside). libpq's space-separated form is not one.
+ */
+export function sourceOf(type: DbType, conn: string): Source | undefined {
   const defPort = DEFAULT_DOCKER_PORT[type];
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(conn.trim())) {
+  const text = conn.trim();
+  const checked = (host: string, port: number, database: string): Source | undefined =>
+    HOST.test(host) && Number.isInteger(port) && port >= 1 && port <= 65535 && DATABASE.test(database) ? { host: host.replace(/^\[|\]$/g, ""), port, database } : undefined;
+
+  const scheme = /^([a-z][a-z0-9+.-]*:\/\/)/i.exec(text)?.[1];
+  if (scheme) {
+    // A password with an unencoded / ? # or @ moves where the host seems to start. The host is
+    // only trusted when parsing the whole string and parsing only what follows its last @ (which no
+    // password can reach) agree on host, port and path.
+    const at = text.lastIndexOf("@");
     try {
-      const u = new URL(conn.trim());
-      return { host: u.hostname.replace(/^\[|\]$/g, ""), port: u.port ? Number(u.port) : defPort, database: decodeURIComponent(u.pathname.replace(/^\//, "")) };
+      const whole = new URL(text);
+      const tail = at < 0 ? whole : new URL(scheme + text.slice(at + 1));
+      if (whole.host !== tail.host || whole.pathname !== tail.pathname || whole.hash !== "") return undefined;
+      if (at >= 0 && whole.username === "" && whole.password === "") return undefined;
+      return checked(tail.hostname, tail.port ? Number(tail.port) : defPort, decodeURIComponent(tail.pathname.replace(/^\//, "")));
     } catch {
       return undefined;
     }
   }
+
+  const kv = keyValues(text);
+  if (!kv) return undefined;
+  const one = (...keys: string[]): string | undefined | null => {
+    const hits = keys.filter((k) => kv.has(k));
+    return hits.length > 1 ? null : hits.length === 1 ? kv.get(hits[0]) : undefined;
+  };
+  const server = one("host", "server", "data source", "address", "addr", "network address");
+  const database = one("database", "initial catalog");
+  const portText = one("port");
+  if (!server || !database || portText === null) return undefined;
+  // mssql: "host,port" or "host\instance"; a "tcp:" prefix is allowed.
+  const m = /^(?:tcp:)?([^,\\]+)(?:\\[A-Za-z0-9_$-]+)?(?:,(\d+))?$/i.exec(server);
+  if (!m) return undefined;
+  const port = m[2] ?? portText;
+  if (port !== undefined && !/^\d+$/.test(port)) return undefined;
+  return checked(m[1].trim(), port === undefined ? defPort : Number(port), database);
+}
+
+/** Key=Value;... with quoted values; null when it is not that form or a key appears twice. */
+function keyValues(text: string): Map<string, string> | null {
   const kv = new Map<string, string>();
-  for (const part of conn.split(";")) {
-    const at = part.indexOf("=");
-    if (at > 0) kv.set(part.slice(0, at).trim().toLowerCase(), part.slice(at + 1).trim());
+  let i = 0;
+  while (i < text.length) {
+    const eq = text.indexOf("=", i);
+    if (eq < 0) return text.slice(i).trim() === "" ? kv : null;
+    const key = text.slice(i, eq).trim().toLowerCase();
+    if (key === "" || key.includes(";")) return null;
+    let j = eq + 1;
+    while (text[j] === " ") j++;
+    let value = "";
+    const q = text[j];
+    if (q === '"' || q === "'") {
+      for (j++; ; j++) {
+        if (j >= text.length) return null; // unclosed quote
+        if (text[j] === q && text[j + 1] === q) {
+          value += q;
+          j++;
+        } else if (text[j] === q) {
+          j++;
+          break;
+        } else value += text[j];
+      }
+      while (text[j] === " ") j++;
+      if (j < text.length && text[j] !== ";") return null;
+    } else {
+      const end = text.indexOf(";", j);
+      value = (end < 0 ? text.slice(j) : text.slice(j, end)).trim();
+      j = end < 0 ? text.length : end;
+    }
+    if (kv.has(key)) return null;
+    kv.set(key, value);
+    i = j + 1;
   }
-  const server = kv.get("host") ?? kv.get("server") ?? kv.get("data source") ?? kv.get("address");
-  if (server === undefined) return undefined;
-  // mssql: "host,port" or "host\instance"; "tcp:" prefix allowed.
-  const m = /^(?:tcp:)?([^,\\]+)(?:\\[^,]*)?(?:,(\d+))?$/i.exec(server);
-  const host = m ? m[1].trim() : server;
-  const port = Number(m?.[2] ?? kv.get("port") ?? defPort);
-  const database = kv.get("database") ?? kv.get("initial catalog") ?? "";
-  return { host, port, database };
+  return kv;
 }
 
 const IMAGE: Record<DbType, RegExp> = { postgres: /postgres|postgis|timescale/i, mssql: /mssql|sql-server|sqlserver|azure-sql-edge/i, mysql: /mysql|mariadb/i };
