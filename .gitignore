@@ -2,6 +2,6 @@ node_modules/
 dist/
 
 # Local notes (not published)
-Handoff.md
+/Handoff.md
 .claude/
 CLAUDE.md
