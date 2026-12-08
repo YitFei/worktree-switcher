@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { WtsError } from "./errors.js";
-import { checkTemplate, ENV_NAME } from "./env.js";
+import { checkTemplate, ENV_NAME, parseTemplate, type Part } from "./env.js";
 
 export const CONFIG_FILE = "wts.json";
 
@@ -31,10 +31,16 @@ export interface ServiceConfig {
 }
 
 /**
- * Something a worktree needs of its own (a database, a folder, a queue): `create` runs once per
- * worktree before its services first start, `drop` when the worktree is removed or pruned.
+ * Something a worktree needs of its own (a database, a folder, a queue), created once per worktree
+ * before its services first start and dropped when the worktree is removed or pruned. Without
+ * `type` the project's own commands do the work; with `type` a built-in driver does (see
+ * resource-driver.ts). `kindOf` tells them apart.
  */
-export interface ResourceConfig {
+export type ResourceConfig = CommandResourceConfig | DatabaseResourceConfig;
+
+/** The project's own commands: `create` runs once per worktree, `drop` on remove and prune. */
+export interface CommandResourceConfig {
+  type?: undefined;
   /** Working directory of both commands, relative to the worktree root. */
   dir: string;
   /** Template; may use {worktree}. Its stdout lines NAME=value become {<resource>.NAME} (see resources.ts). */
@@ -43,6 +49,42 @@ export interface ResourceConfig {
   drop: string;
   /** How long `create` or `drop` may run before wts stops it. */
   timeoutSec: number;
+}
+
+export const DB_TYPES = ["postgres", "mssql", "mysql"] as const;
+export type DbType = (typeof DB_TYPES)[number];
+
+/** The server's port inside the container when `dockerPort` is not given. */
+export const DEFAULT_DOCKER_PORT: Record<DbType, number> = { postgres: 5432, mssql: 1433, mysql: 3306 };
+
+/** The values a database resource gives templates: {<resource>.name}, ... (the url is computed when rendered). */
+export const DB_VALUE_KEYS = ["name", "host", "port", "user", "url"] as const;
+
+/** A database per worktree: a snapshot of the `from` database, made by wts with the database's own tools. */
+export interface DatabaseResourceConfig {
+  type: DbType;
+  /** "env:NAME": the source (dev) connection string, read from the environment at run time. */
+  from: string;
+  /** Name of the new database; contains {worktree} (folded to a-z, 0-9 and _). */
+  name: string;
+  /** "env:NAME": the connection that reads the source and creates, owns and drops the copies. Default: `from`. */
+  admin: string;
+  /** Container name: the tools run inside it (docker exec). Absent: host mode. */
+  docker?: string;
+  /** The server's port inside the container. */
+  dockerPort: number;
+  /** Server names allowed besides the local ones. */
+  allowHosts: string[];
+  /** "server": refuse to create while the admin role could drop the source. "wts": wts's own checks only. */
+  guard: "server" | "wts";
+  /** How long one snapshot (dump and restore) may run. */
+  timeoutSec: number;
+}
+
+export type ResourceKind = "command" | "database";
+
+export function kindOf(cfg: ResourceConfig): ResourceKind {
+  return cfg.type === undefined ? "command" : "database";
 }
 
 export interface Config {
@@ -119,23 +161,12 @@ export function parseConfig(text: string, source: string): Config {
     if (!ENV_NAME.test(name) || name === "self" || name === "worktree") fail(`${where}: a resource name is letters, digits and _ (not "self" or "worktree")`);
     if (services[name]) fail(`${where}: a service has the same name; templates could not tell them apart`);
     if (!isObject(res)) fail(`${where} must be an object with create and drop`);
-    const { dir = ".", create, drop, timeoutSec = 300 } = res as Record<string, unknown>;
-    if (typeof dir !== "string") fail(`${where}.dir must be a string`);
-    if (typeof timeoutSec !== "number" || timeoutSec <= 0) fail(`${where}.timeoutSec must be a positive number`);
-    for (const [key, cmd] of [["create", create], ["drop", drop]] as const) {
-      if (typeof cmd !== "string" || cmd.trim() === "") fail(`${where}.${key} must be a non-empty command`);
-      // create runs before any value exists; drop may use the values create printed.
-      const own = { services: [], resources: key === "drop" ? [name] : [], self: false };
-      try {
-        checkTemplate(cmd as string, own);
-      } catch (e) {
-        fail(`${where}.${key}: ${(e as Error).message} (${key} may use {worktree}${key === "drop" ? ` and {${name}.<value>}` : ""})`);
-      }
-    }
-    resources[name] = { dir: dir as string, create: create as string, drop: drop as string, timeoutSec: timeoutSec as number };
+    const r = res as Record<string, unknown>;
+    resources[name] = r.type === undefined ? parseCommandResource(name, r, fail) : parseDatabaseResource(name, r, fail);
   }
 
-  const scope = { services: Object.keys(services), resources: Object.keys(resources), self: true };
+  const resourceKeys = Object.fromEntries(Object.entries(resources).filter(([, r]) => kindOf(r) === "database").map(([n]) => [n, DB_VALUE_KEYS]));
+  const scope = { services: Object.keys(services), resources: Object.keys(resources), resourceKeys, self: true };
   for (const [name, svc] of Object.entries(services)) {
     for (const [key, template] of Object.entries(svc.env ?? {})) {
       try {
@@ -149,6 +180,75 @@ export function parseConfig(text: string, source: string): Config {
     for (const p of ports) if (inRange(p, r)) fail(`services.${name}.targets contains the fixed port ${p} of another service`);
   }
   return { mode: mode as Mode, readyTimeoutSec: readyTimeoutSec as number, services, resources };
+}
+
+type Fail = (msg: string) => never;
+
+function parseCommandResource(name: string, res: Record<string, unknown>, fail: Fail): CommandResourceConfig {
+  const where = `resources.${name}`;
+  const { dir = ".", create, drop, timeoutSec = 300 } = res;
+  if (typeof dir !== "string") fail(`${where}.dir must be a string`);
+  if (typeof timeoutSec !== "number" || timeoutSec <= 0) fail(`${where}.timeoutSec must be a positive number`);
+  for (const [key, cmd] of [["create", create], ["drop", drop]] as const) {
+    if (typeof cmd !== "string" || cmd.trim() === "") fail(`${where}.${key} must be a non-empty command`);
+    // create runs before any value exists; drop may use the values create printed.
+    const own = { services: [], resources: key === "drop" ? [name] : [], self: false };
+    try {
+      checkTemplate(cmd as string, own);
+    } catch (e) {
+      fail(`${where}.${key}: ${(e as Error).message} (${key} may use {worktree}${key === "drop" ? ` and {${name}.<value>}` : ""})`);
+    }
+  }
+  return { dir: dir as string, create: create as string, drop: drop as string, timeoutSec: timeoutSec as number };
+}
+
+const ENV_REF = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
+
+function parseDatabaseResource(name: string, res: Record<string, unknown>, fail: Fail): DatabaseResourceConfig {
+  const where = `resources.${name}`;
+  const { type, from, admin = from, docker, dockerPort, allowHosts = [], guard = "server", timeoutSec = 900 } = res;
+  if (!(DB_TYPES as readonly unknown[]).includes(type)) fail(`${where}.type must be "postgres", "mssql" or "mysql" (leave it out for a resource with create and drop)`);
+  if (res.create !== undefined || res.drop !== undefined || res.dir !== undefined) fail(`${where}: a resource with a type has no create, drop or dir; remove them or remove type`);
+  if (typeof from !== "string" || !ENV_REF.test(from)) fail(`${where}.from must be "env:NAME" (a connection string in wts.json would put its password in git)`);
+  if (typeof admin !== "string" || !ENV_REF.test(admin)) fail(`${where}.admin must be "env:NAME"`);
+  checkDatabaseName(where, res.name, fail);
+  if (docker !== undefined && (typeof docker !== "string" || docker.trim() === "")) fail(`${where}.docker must be a container name`);
+  const port = dockerPort ?? DEFAULT_DOCKER_PORT[type as DbType];
+  if (!isPort(port)) fail(`${where}.dockerPort must be an integer 1-65535`);
+  if (!Array.isArray(allowHosts) || allowHosts.some((h) => typeof h !== "string" || h.trim() === "")) fail(`${where}.allowHosts must be an array of host names`);
+  if (guard !== "server" && guard !== "wts") fail(`${where}.guard must be "server" or "wts"`);
+  if (typeof timeoutSec !== "number" || timeoutSec <= 0) fail(`${where}.timeoutSec must be a positive number`);
+  return {
+    type: type as DbType,
+    from: from as string,
+    name: res.name as string,
+    admin: admin as string,
+    ...(docker !== undefined ? { docker: docker as string } : {}),
+    dockerPort: port as number,
+    allowHosts: [...(allowHosts as string[])],
+    guard: guard as "server" | "wts",
+    timeoutSec: timeoutSec as number,
+  };
+}
+
+/**
+ * A database name template: {worktree} is its only token and is required, and the literal text is
+ * already what the server keeps (database names are folded to lower case), so the rendered name
+ * is predictable from wts.json alone.
+ */
+function checkDatabaseName(where: string, name: unknown, fail: Fail): void {
+  const example = `e.g. "app_{worktree}"`;
+  if (typeof name !== "string") fail(`${where}.name must contain {worktree}, ${example}`);
+  let parts: Part[];
+  try {
+    parts = parseTemplate(name as string);
+  } catch (e) {
+    return fail(`${where}.name: ${(e as Error).message}`);
+  }
+  const unknown = parts.find((p): p is { token: string } => typeof p !== "string" && p.token !== "worktree");
+  if (unknown) fail(`${where}.name: unknown token {${unknown.token}}; use {worktree}`);
+  if (!parts.some((p) => typeof p !== "string")) fail(`${where}.name must contain {worktree}, ${example}`);
+  if (parts.some((p) => typeof p === "string" && !/^[a-z0-9_]*$/.test(p))) fail(`${where}.name: outside {worktree} only a-z, 0-9 and _ (database names are folded to lower case)`);
 }
 
 function parseEnvMap(v: unknown): Record<string, string> | null {

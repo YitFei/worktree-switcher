@@ -7,21 +7,46 @@
 // {<resource>.NAME}; other lines are just output. A non-zero exit means "not created".
 import fs from "node:fs";
 import path from "node:path";
-import type { Config } from "./config.js";
+import type { Config, DbType, ResourceKind } from "./config.js";
 import { ENV_NAME, parseTemplate } from "./env.js";
 import { WtsError } from "./errors.js";
 import { normPath } from "./owner.js";
 
 export interface ResourceRecord {
-  /** The values `create` printed (NAME=value lines). */
+  /** Which driver made it (resource-driver.ts). Absent: "command", as in files written before typed resources. */
+  kind?: ResourceKind;
+  /**
+   * Where a typed resource's create or drop stands (write-ahead: recorded before the server is
+   * touched). Absent: "ready". Command records never set it.
+   */
+  phase?: "creating" | "ready" | "refused";
+  /** The values `create` printed (NAME=value lines). Typed resources keep no secret here. */
   values: Record<string, string>;
-  /** The resource's `dir` and `drop` template when it was created: used when wts.json no longer has it. */
-  dir: string;
-  drop: string;
+  /** Command records: the resource's `dir` and `drop` template when it was created, used when wts.json no longer has it. */
+  dir?: string;
+  drop?: string;
+  /** Database records: what was created, where, and from what. No password and no url. */
+  db?: DatabaseRecord;
   createdAt: string;
   /** Set when `wts remove` asked for a drop and it failed: `wts prune` retries it. */
   removing?: string;
   dropError?: string;
+}
+
+/** A database copy as created: the drop takes its target from here, never from the template. */
+export interface DatabaseRecord {
+  type: DbType;
+  host: string;
+  port: number;
+  docker?: string;
+  dockerPort?: number;
+  /** The copy. */
+  database: string;
+  /** The database it was copied from. */
+  source: string;
+  /** Names of the environment variables (not their values) of `from` and `admin`. */
+  fromEnv: string;
+  adminEnv: string;
 }
 
 /** worktree path → resource → record, in the order the resources were created. */
@@ -104,7 +129,8 @@ export function parseValues(stdout: string): Record<string, string> {
  * resource's own drop. A create that exits 0 without printing one of them did not really succeed.
  */
 export function neededKeys(config: Pick<Config, "services" | "resources">, resource: string): string[] {
-  const templates = [config.resources[resource]?.drop ?? "", ...Object.values(config.services).flatMap((s) => Object.values(s.env ?? {}))];
+  const res = config.resources[resource];
+  const templates = [res?.type === undefined ? (res?.drop ?? "") : "", ...Object.values(config.services).flatMap((s) => Object.values(s.env ?? {}))];
   const keys = new Set<string>();
   for (const t of templates) {
     for (const part of parseTemplate(t)) {

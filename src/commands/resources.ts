@@ -1,20 +1,20 @@
-// Per-worktree resources: `create` before a worktree's services first start, `drop` on
-// `wts remove` and `wts prune`. The commands are the project's; wts runs them, keeps the values
-// `create` printed (resources.json) and hands them to templates.
-import { execFileSync, spawn } from "node:child_process";
+// Per-worktree resources: created before a worktree's services first start, dropped on `wts
+// remove` and `wts prune`. This file is the flow, once for every kind (when, the lock,
+// resources.json, sharing, remove and prune); the kind's driver does the work (resource-driver.ts).
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { WtsError } from "../errors.js";
-import { render } from "../env.js";
 import { isAlive, samePath } from "../owner.js";
 import { killTree, snapshot } from "../platform/win.js";
+import { kindOf, type ResourceKind } from "../config.js";
+import type { DropOptions, DropOutcome, ResourceDriver } from "../resource-driver.js";
+import { commandDriver } from "./resource-command.js";
 import { discover } from "../discover.js";
 import { readPortMap, writePortMap } from "../ports.js";
 import {
   keyOf,
   liveSharer,
-  neededKeys,
-  parseValueLine,
   pruneTargets,
   readResourceMap,
   recordsOf,
@@ -29,6 +29,20 @@ const LOCK_WAIT_MS = 15 * 60_000;
 /** A lock file with no pid yet is being written by a starting wts; only older than this is it stale. */
 const LOCK_GRACE_MS = 10_000;
 
+/** The driver of each resource kind. A kind without one loads from wts.json but cannot be created yet. */
+const DRIVERS: Partial<Record<ResourceKind, ResourceDriver>> = { command: commandDriver };
+
+function driverOf(kind: ResourceKind, name: string): ResourceDriver {
+  const driver = DRIVERS[kind];
+  if (!driver) throw new WtsError(`resources.${name}: ${kind} resources are not supported by this version of wts yet`);
+  return driver;
+}
+
+/** The driver that made `rec` (records without a kind are command records). */
+function driverOfRecord(rec: ResourceRecord, name: string): ResourceDriver {
+  return driverOf(rec.kind ?? "command", name);
+}
+
 /**
  * The values of this worktree's resources, creating the ones that do not exist yet (in wts.json
  * order). A failed `create` throws: nothing that needs its values may start.
@@ -36,7 +50,7 @@ const LOCK_GRACE_MS = 10_000;
 export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string, Record<string, string>>> {
   const names = Object.keys(ctx.config.resources);
   if (names.length === 0) return {};
-  const valuesOf = (map: ResourceMap) => Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).map(([n, r]) => [n, r.values]));
+  const valuesOf = (map: ResourceMap) => Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).map(([n, r]) => [n, driverOfRecord(r, n).values(r)]));
   const missing = (map: ResourceMap) => names.filter((n) => !recordsOf(map, ctx.current)[n]);
 
   let map = readResourceMap(ctx.store.dir);
@@ -48,29 +62,12 @@ export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string
     checkNotRemoving(ctx, map);
     for (const name of missing(map)) {
       const res = ctx.config.resources[name];
-      const cmd = render(res.create, { worktree: ctx.current, ports: {} });
-      const cwd = path.join(ctx.current, res.dir);
-      if (!fs.existsSync(cwd)) throw new WtsError(`resources.${name}.dir does not exist: ${cwd}`);
-      console.error(`creating ${name} for ${path.basename(ctx.current)}: ${cmd}`);
-      const r = await runCommand(name, cmd, cwd, res.timeoutSec);
-      if (r.error) {
-        throw new WtsError(`resources.${name}.create failed (${r.error}): ${cmd}\nNothing was started. Fix the command or what it needs, then try again.`);
-      }
-      const absent = neededKeys(ctx.config, name).filter((k) => !(k in r.values));
-      if (absent.length > 0) {
-        const printed = Object.keys(r.values);
-        throw new WtsError(
-          `resources.${name}.create exited 0 but printed no ${absent.map((k) => `${k}=`).join(", ")} line ` +
-            `(wts.json uses {${name}.${absent[0]}}; it printed ${printed.length ? printed.join(", ") : "no NAME=value lines"}; names are case-sensitive): ${cmd}\n` +
-            `Nothing was recorded or started. Fix the command or wts.json, then try again; the command runs again, so it must cope with what this run made.`,
-        );
-      }
-      const record: ResourceRecord = { values: r.values, dir: res.dir, drop: res.drop, createdAt: new Date().toISOString() };
+      const driver = driverOf(kindOf(res), name);
+      const record = await driver.create(ctx, name, res);
       const key = keyOf(map, ctx.current);
       map[key] = { ...(map[key] ?? {}), [name]: record };
       writeResourceMap(ctx.store.dir, map); // at once: a later failure must not forget this one
-      const keys = Object.keys(r.values);
-      console.error(`created ${name}${keys.length ? ` (values: ${keys.join(", ")})` : " (it printed no NAME=value lines)"}`);
+      console.error(`created ${name} (${driver.describe(record)})`);
     }
     return valuesOf(map);
   });
@@ -104,13 +101,12 @@ export interface DropResult {
 
 /**
  * Drop `names` of `worktree` (reverse creation order) and forget each one that dropped. A failed
- * drop stays recorded, marked for `wts prune`. The current wts.json's `drop` is used when it still
- * has the resource, else the one recorded at create time. Runs in the resource's `dir` of that
- * worktree, or of the current one when the worktree is gone. A resource that another live
+ * drop stays recorded, marked for `wts prune`; a refused one stays recorded as refused, for a
+ * person. The record's driver does the drop (resource-driver.ts). A resource that another live
  * worktree uses too (same values or same drop command, see `liveSharer`) is not dropped: it is
  * forgotten for this worktree, with a warning.
  */
-export async function dropResources(ctx: CtxWithConfig, worktree: string, names: string[]): Promise<DropResult> {
+export async function dropResources(ctx: CtxWithConfig, worktree: string, names: string[], opts: DropOptions = { force: false }): Promise<DropResult> {
   return withLock(ctx.store.dir, async () => {
     const map = readResourceMap(ctx.store.dir);
     const key = keyOf(map, worktree);
@@ -118,8 +114,7 @@ export async function dropResources(ctx: CtxWithConfig, worktree: string, names:
     const result: DropResult = { dropped: [], failed: [], skipped: [] };
     for (const name of Object.keys(recs).filter((n) => names.includes(n)).reverse()) {
       const rec = recs[name];
-      const res = ctx.config.resources[name];
-      const sharer = liveSharer(map, worktree, name, ctx.worktrees, dropCommandOf(ctx, name));
+      const sharer = liveSharer(map, worktree, name, ctx.worktrees, targetOf(ctx, name));
       if (sharer) {
         delete recs[name];
         map[key] = recs;
@@ -130,25 +125,24 @@ export async function dropResources(ctx: CtxWithConfig, worktree: string, names:
         );
         continue;
       }
-      const dir = res?.dir ?? rec.dir;
-      const cwd = [path.join(worktree, dir), path.join(ctx.current, dir)].find((d) => fs.existsSync(d)) ?? ctx.current;
-      let reason: string | null;
-      let cmd = "";
+      let outcome: DropOutcome;
       try {
-        cmd = render(res?.drop ?? rec.drop, { worktree, ports: {}, resources: { [name]: rec.values } });
-        console.log(`dropping ${name} of ${path.basename(worktree)}: ${cmd}`);
-        reason = (await runCommand(name, cmd, cwd, res?.timeoutSec ?? 300)).error;
+        outcome = await driverOfRecord(rec, name).drop(ctx, worktree, name, rec, opts);
       } catch (e) {
-        reason = (e as Error).message;
+        outcome = { failed: (e as Error).message };
       }
-      if (reason === null) {
+      if (outcome === null) {
         delete recs[name];
         result.dropped.push(name);
         console.log(`dropped ${name}`);
+      } else if ("refused" in outcome) {
+        recs[name] = { ...rec, phase: "refused", dropError: outcome.refused };
+        result.failed.push({ name, reason: outcome.refused });
+        console.error(`refused to drop ${name} (${outcome.refused})`);
       } else {
-        recs[name] = { ...rec, removing: rec.removing ?? new Date().toISOString(), dropError: reason };
-        result.failed.push({ name, reason });
-        console.error(`drop of ${name} failed (${reason})${cmd ? `: ${cmd}` : ""}`);
+        recs[name] = { ...rec, removing: rec.removing ?? new Date().toISOString(), dropError: outcome.failed };
+        result.failed.push({ name, reason: outcome.failed });
+        console.error(`drop of ${name} failed (${outcome.failed})${outcome.what ? `: ${outcome.what}` : ""}`);
       }
       map[key] = recs;
       writeResourceMap(ctx.store.dir, map);
@@ -157,9 +151,9 @@ export async function dropResources(ctx: CtxWithConfig, worktree: string, names:
   });
 }
 
-/** How `name` would be dropped for a worktree: the current wts.json's `drop`, else the recorded one, rendered. */
-function dropCommandOf(ctx: CtxWithConfig, name: string): (worktree: string, rec: ResourceRecord) => string {
-  return (worktree, rec) => render(ctx.config.resources[name]?.drop ?? rec.drop, { worktree, ports: {}, resources: { [name]: rec.values } });
+/** What a drop of `name` would act on for a worktree (its driver's `target`), for liveSharer. */
+function targetOf(ctx: CtxWithConfig, name: string): (worktree: string, rec: ResourceRecord) => string {
+  return (worktree, rec) => driverOfRecord(rec, name).target(ctx, worktree, name, rec);
 }
 
 export interface RemoveOptions {
@@ -201,7 +195,7 @@ export async function removeWorktree(ctx: CtxWithConfig, target: string | undefi
   await stopServices(ctx, wt);
 
   const names = Object.keys(recordsOf(readResourceMap(ctx.store.dir), wt));
-  const result: DropResult = names.length > 0 ? await dropResources(ctx, wt, names) : { dropped: [], failed: [], skipped: [] };
+  const result: DropResult = names.length > 0 ? await dropResources(ctx, wt, names, { force: opts.force }) : { dropped: [], failed: [], skipped: [] };
 
   const portMap = readPortMap(ctx.store.dir);
   const portKey = Object.keys(portMap).find((k) => samePath(k, wt));
@@ -297,7 +291,7 @@ export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<voi
   }
   for (const t of targets) {
     const why = t.vanished ? " (worktree no longer exists)" : " (left by wts remove)";
-    const shared = t.resources.filter((n) => liveSharer(map, t.worktree, n, ctx.worktrees, dropCommandOf(ctx, n)));
+    const shared = t.resources.filter((n) => liveSharer(map, t.worktree, n, ctx.worktrees, targetOf(ctx, n)));
     const drop = t.resources.filter((n) => !shared.includes(n));
     if (drop.length) console.log(`${opts.dryRun ? "would drop" : "dropping"} ${drop.join(", ")} of ${t.worktree}${why}`);
     if (shared.length) console.log(`${opts.dryRun ? "would keep" : "keeping"} ${shared.join(", ")} of ${t.worktree}${why}: another live worktree uses the same; only forgotten`);
@@ -316,56 +310,6 @@ export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<voi
   }
   if (failed.length > 0) throw new WtsError(`could not drop ${failed.join(", ")}; it stays recorded for the next \`wts prune\``);
   console.log("pruned");
-}
-
-export interface CommandResult {
-  /** null on success; else why it failed (exit code, timeout, could not start). */
-  error: string | null;
-  values: Record<string, string>;
-}
-
-/**
- * Run a resource command through the shell. Output is shown as it comes, prefixed with the
- * resource name; NAME=value lines are kept as values and shown by name only (they may be secrets).
- * Progress goes to stderr (as does `ensureResources`'), so the first `wts env <service> --dotenv >
- * .env` or `wts port <service>` of a worktree, which runs `create`, still prints only its answer.
- */
-export function runCommand(name: string, cmd: string, cwd: string, timeoutSec: number): Promise<CommandResult> {
-  return new Promise((resolve) => {
-    const values: Record<string, string> = {};
-    const child = spawn(cmd, { shell: true, cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (child.pid) killTree(child.pid);
-    }, timeoutSec * 1000);
-    const lines = (stream: NodeJS.ReadableStream, onLine: (l: string) => void) => {
-      let buf = "";
-      stream.setEncoding("utf8");
-      stream.on("data", (chunk: string) => {
-        buf += chunk;
-        const parts = buf.split(/\r?\n/);
-        buf = parts.pop() ?? "";
-        parts.forEach(onLine);
-      });
-      stream.on("end", () => buf && onLine(buf));
-    };
-    lines(child.stdout!, (l) => {
-      const v = parseValueLine(l);
-      if (v) values[v.name] = v.value;
-      else if (l.trim()) console.error(`  ${name}| ${l}`);
-    });
-    lines(child.stderr!, (l) => l.trim() && console.error(`  ${name}| ${l}`));
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      resolve({ error: `could not start: ${e.message}`, values });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (timedOut) resolve({ error: `stopped after ${timeoutSec}s (resources.${name}.timeoutSec)`, values });
-      else resolve({ error: code === 0 ? null : `exit code ${code}`, values });
-    });
-  });
 }
 
 /** One resource operation at a time per repo (several `wts env` may start at once). */

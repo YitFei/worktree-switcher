@@ -11,6 +11,7 @@ src/
   config.ts         wts.json: parse and validate (mode, services, port ranges, env templates, resources)
   env.ts            templates ({worktree}, {self.port}, {<service>.port}, {<resource>.<key>}): parse, check, render
   resources.ts      per-worktree resources: resources.json, the NAME=value contract of `create`, prune targets
+  resource-driver.ts  the one interface every resource kind implements (create, drop, values, describe, target)
   context.ts        loadContext: current worktree, the repo's worktrees, the Store; remembers the repo
   git.ts            git rev-parse / worktree list
   state.ts          Store (<git-common-dir>/wts/): state.json, lock.json, logs; checkLock
@@ -24,7 +25,8 @@ src/
   hook.ts           Claude Code PreToolUse guard
   mcp.ts            MCP server: tools and instructions for agents
   commands/         status, switch (+restart), stop, logs, lock, focus, select (proxy), env, resources
-                    (create/drop, remove, prune), watch, setup
+                    (the flow for every kind: create/drop, remove, prune), resource-command (the command
+                    driver), watch, setup
   focus/            focus sources for Auto mode: Orca's state DB, ~/.wts/focus.json
   platform/win.ts   Windows: listeners, process snapshot (exe, command line, cwd), kill tree
   platform/widget.ts  the floating button / tray icon (PowerShell + WinForms) and its IPC
@@ -154,6 +156,14 @@ child can exit first, and exits with the child's code.
 ### Per-worktree resources (`resources.ts`, `commands/resources.ts`)
 
 wts runs the project's own `create` and `drop` commands; it never knows what a resource is.
+
+`commands/resources.ts` is the flow, once for every kind of resource: when to create, the lock,
+`resources.json`, sharing, remove and prune. The work is the driver's (`resource-driver.ts`), picked
+by the wts.json entry when creating (`kindOf`: no `type` = `command`) and by the record's `kind` when
+dropping (no `kind` = `command`, so older `resources.json` files keep working). The command driver
+(`commands/resource-command.ts`) runs the project's commands as described below. wts.json already
+accepts typed resources (`"type": "postgres" | "mssql" | "mysql"`, validated at load time), but this
+version has no driver for them yet: their first create stops with "not supported by this version".
 
 - **Create.** `worktreeVars` (used by `wts switch`/`restart` in run mode, `wts env`, `wts port`
   and the MCP tools) calls `ensureResources`: for each resource in wts.json without a record for
