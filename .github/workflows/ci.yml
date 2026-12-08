@@ -18,3 +18,39 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm pack --dry-run
+
+  # Database snapshots against real servers (docs/01.db-snapshots/README.md 13j, slice 13f): Linux,
+  # because service containers need an Ubuntu runner. Every password below is a throwaway value for
+  # a throwaway container in this job; nothing prints them (the scripts read them by name).
+  db:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only-superuser
+          # Password checks on every connection, inside the container too (no trust line).
+          POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      WTS_CI_SUPERUSER: postgresql://postgres:ci-only-superuser@localhost:5432/postgres
+      DEV_DB_URL: postgresql://app:ci-only-app@localhost:5432/app
+      WTS_DB_URL: postgresql://wts_app:ci-only-wts-app@localhost:5432/app
+      WTS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: wts against postgres (add, setup twice, copies in docker and host mode, G1, prune, wrong password)
+        run: bash test/ci/postgres.sh
+      - name: live postgres tests (quoting payloads, isolation attacks, G1 probe, password delivery) and POSIX killTree
+        run: node --test dist/test/db-live-postgres.test.js dist/test/kill-tree.test.js
+        env:
+          WTS_TEST_PG_LIVE: "1"
