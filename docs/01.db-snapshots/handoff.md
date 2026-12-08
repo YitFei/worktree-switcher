@@ -3,15 +3,26 @@
 ## Where it stands
 
 - Design revision 3 is approved (owner, 2026-12-08) and recorded in [README.md](README.md).
-- **No code exists yet.** The design was written against commit `b116f9f` of `main`; the repo has moved on (0.2.0 added `new env`, resources, `remove` and `prune`), so check each file and line reference in the README against the current code before building.
-- Nothing is verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
+- **13a is built** ([PR #6](https://github.com/YitFei/worktree-switcher/pull/6), review [review-2026-12-08-13a.md](review-2026-12-08-13a.md)):
+  - `ResourceConfig` is a union. A resource without `type` is a command resource, as before. A resource with `type` is a database resource, validated when wts.json loads, with every section 8 error tested word for word in `test/db-config.test.ts`.
+  - `ResourceRecord` gains optional `kind`, `phase` and `db`. A record without `kind` is a command record, so old `resources.json` files keep working.
+  - The `ResourceDriver` interface lives in `src/resource-driver.ts`. The command driver is in `src/commands/resource-command.ts`, moved from the old code with no change in behavior.
+  - The flow in `src/commands/resources.ts` picks the driver through the `DRIVERS` table.
+  - A typed resource loads, but its first create refuses with "database resources are not supported by this version of wts yet" and records nothing.
+- Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
+- The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
 ## Next steps
 
 Build in the order of the slices (README section 13), each about 200 lines with its own proof:
 
-1. 13a: config union, record fields, driver interface; command resources move into the command driver, behavior unchanged.
-2. 13b: database skeleton with a fake dialect (write-ahead phases, rollback, guards G2-G6, store id, `redact()`, `prune --yes`, `env:NAME` resolver).
+1. 13a: done (PR #6).
+2. 13b, which must also do the following:
+   - Register `database: <driver>` in `DRIVERS` in `src/commands/resources.ts`.
+   - Add a create-time record hook to `ResourceDriver.create`, for example a `record(rec)` callback that the flow writes under the lock, for the write-ahead `creating` phase. The flow must stay the only writer of `resources.json`: no second writer in the driver (review M1).
+   - Make `checkNotRemoving` and `pruneTargets` read `phase`. A `refused` record must block the start and be listed by prune (never dropped), and a `creating` record with no live lock holder counts as removing (README section 10). `dropResources` already records `phase: "refused"`, but nothing reads it yet (review M2). The "waiting for wts prune" message must change for a refusal.
+   - Check the length limit of the database name (63 / 64 / 128) at create time, since it depends on the worktree.
+   - Then 13b's own scope: database skeleton with a fake dialect (write-ahead phases, rollback, guards G2-G6, store id, `redact()`, `prune --yes`, `env:NAME` resolver).
 3. 13c: `wts init --db` = `wts db add` (one function), MCP `wts_init` fields. Can run beside 13b once 13a is in.
 4. 13d: postgres dialect (host and docker).
 5. 13e: `wts db setup` frame and the postgres statement builder.
@@ -30,3 +41,9 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 ## Decisions made
 
 All in [README.md](README.md) sections 7 and 8: 7a-7e approved 2026-12-07, 7f-7l and 8a-8c approved with revision 3 on 2026-12-08.
+
+13a (reversible; details in PR #6 "Decisions made"):
+- `target` was added to the driver interface so that `liveSharer` stays generic.
+- `describe` also feeds the "created" line.
+- One extra load-time message: `resources.<name>.docker must be a container name`.
+- The `name` checks run in this order: unknown token, then missing `{worktree}`, then the character set.
