@@ -45,6 +45,8 @@ export interface Scope {
   services: string[];
   /** Resource names whose values (`{<resource>.<key>}`) are allowed. */
   resources?: string[];
+  /** Resources whose value names are fixed (typed resources): a value outside the list is an error at load time. */
+  resourceKeys?: Record<string, readonly string[]>;
   /** Whether `{self.*}` is allowed (only inside a service's own settings). */
   self: boolean;
 }
@@ -64,6 +66,8 @@ export function checkToken(token: string, scope: Scope): string | null {
     return key === "port" ? null : `unknown token {${token}}; a service provides only {${name}.port}`;
   }
   if (scope.resources?.includes(name)) {
+    const keys = scope.resourceKeys?.[name];
+    if (keys) return keys.includes(key) ? null : `unknown token {${token}}: resource "${name}" provides ${keys.join(", ")}`;
     return ENV_NAME.test(key) ? null : `unknown token {${token}}: a resource value name is like {${name}.url}`;
   }
   return `unknown token {${token}}: no ${scope.resources ? "service or resource" : "service"} "${name}" in wts.json`;
