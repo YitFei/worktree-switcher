@@ -508,7 +508,37 @@ test("B1: when wts.json no longer has the resource, the drop waits (failed, reco
   assert.deepEqual(server.calls, []);
   assert.equal(server.dbs.has("app_feat_login"), true);
   assert.ok(d.rec?.removing);
-  assert.equal(d.rec?.dropError, 'wts.json has no database resource "db" any more; wts takes the role that drops only from its admin');
+  assert.equal(d.rec?.dropError, 'wts.json has no database resource "db" any more; wts takes the role that drops only from its admin. Put resources.db back in wts.json and run `wts prune --yes`, or a person drops app_feat_login and removes the record');
+});
+
+test("B2: after wts.json renames db to db2, the worktree starts; remove and prune keep the old db record (no drop without its admin) until wts.json has it again", async () => {
+  const { a, store, ctx } = setup();
+  forge(store, a, {});
+  copy(store, a, "app_feat_login");
+  const renamed: CtxWithConfig = {
+    ...ctx(a),
+    config: parseConfig(JSON.stringify({ resources: { db2: { ...DB, name: "app2_{worktree}" } }, services: { api: { port: 47931, cmd: "x", env: { DATABASE_URL: "{db2.url}" } } } }), "wts.json"),
+  };
+  const start = await run(() => ensureResources(renamed));
+  assert.equal(start.error, undefined, start.error?.message);
+  assert.deepEqual(Object.keys(start.value ?? {}), ["db2"]);
+  assert.equal(start.value?.db2.url, url("wts_app", PW_ADMIN, "localhost", 5432, "app2_feat_login"));
+
+  server.calls = [];
+  const rm = await run(() => dropResources(renamed, a, ["db"]));
+  assert.equal(rm.value?.failed[0]?.name, "db");
+  assert.deepEqual(server.calls, []);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.ok(readResourceMap(store.dir)[a].db.removing);
+
+  const pr = await run(() => prune({ ...renamed, worktrees: [] }, { yes: true, dryRun: false }));
+  assert.match(pr.error!.message, /could not drop db of feat-login/);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+
+  const back = await run(() => prune(ctx(a, []), { yes: true, dryRun: false })); // wts.json has db again
+  assert.equal(back.error, undefined, back.error?.message);
+  assert.equal(server.dbs.has("app_feat_login"), false);
+  assert.equal(readResourceMap(store.dir)[a]?.db, undefined);
 });
 
 // ---- M3: prune re-checks under the lock ------------------------------------------------------

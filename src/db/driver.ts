@@ -177,7 +177,7 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
 function adminOf(ctx: CtxWithConfig, name: string, rec: ResourceRecord): { ref: string } | { refused: string; failed?: true } {
   const cfg = current(ctx, name);
   const db = dbOf(rec);
-  if (!cfg) return { refused: `wts.json has no database resource "${name}" any more; wts takes the role that drops only from its admin`, failed: true };
+  if (!cfg) return { refused: `wts.json has no database resource "${name}" any more; wts takes the role that drops only from its admin. Put resources.${name} back in wts.json and run \`wts prune --yes\`, or a person drops ${dbOf(rec).database} and removes the record`, failed: true };
   if (envName(cfg.admin) !== db.adminEnv) return { refused: `its record names the admin variable ${db.adminEnv}, but resources.${name}.admin is ${cfg.admin}; wts takes the role that drops only from wts.json` }; // guard:B1
   return { ref: cfg.admin };
 }

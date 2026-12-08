@@ -52,7 +52,11 @@ function driverOfRecord(rec: ResourceRecord, name: string): ResourceDriver {
 export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string, Record<string, string>>> {
   const names = Object.keys(ctx.config.resources);
   if (names.length === 0) return {};
-  const valuesOf = (map: ResourceMap) => Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).map(([n, r]) => [n, driverOfRecord(r, n).values(ctx, n, r)]));
+  // Only the resources wts.json has: a template can use no other (load refuses an unknown token),
+  // and a database record of a resource wts.json dropped or renamed has no admin to compute its url.
+  // That record stays for `wts remove` / `wts prune`, which keep it until wts.json has it again.
+  const valuesOf = (map: ResourceMap) =>
+    Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).filter(([n]) => names.includes(n)).map(([n, r]) => [n, driverOfRecord(r, n).values(ctx, n, r)]));
   // A record still "creating" is not there yet: another wts may be creating it (wait for the lock).
   const missing = (map: ResourceMap) => names.filter((n) => !recordsOf(map, ctx.current)[n] || recordsOf(map, ctx.current)[n].phase === "creating");
 
