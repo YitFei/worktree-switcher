@@ -13,6 +13,8 @@ export interface ToolCall {
   env?: Record<string, string>;
   /** Run inside this container with `docker exec -i`. */
   docker?: string;
+  /** Inherited variables whose names match are dropped before `env` is added (e.g. PG*). */
+  dropEnv?: RegExp;
   /** Text written to the tool's stdin (SQL for psql). */
   stdin?: string;
 }
@@ -31,9 +33,15 @@ export function commandLine(call: ToolCall): string[] {
   return ["docker", "exec", "-i", ...env, call.docker, ...call.argv];
 }
 
+/** The environment a tool (or the docker client, which passes `env` on by name) starts with. */
+export function toolEnv(call: ToolCall, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const kept = call.dropEnv ? Object.fromEntries(Object.entries(base).filter(([k]) => !call.dropEnv!.test(k))) : base;
+  return mergeEnv(kept, call.env ?? {});
+}
+
 function start(call: ToolCall) {
   const [cmd, ...args] = commandLine(call);
-  return spawn(cmd, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: mergeEnv(process.env, call.env ?? {}) });
+  return spawn(cmd, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: toolEnv(call) });
 }
 
 /** The tool's name for messages: "psql", or "psql in container dev-postgres". */

@@ -96,7 +96,10 @@ export interface Marker {
 const MARKER_PREFIX = "wts-owner:v1:";
 
 export function formatMarker(m: Required<Marker>): string {
-  return MARKER_PREFIX + JSON.stringify({ wts: m.wts, worktree: m.worktree, database: m.database, source: m.source, created: m.created });
+  // Plain ASCII (review B3): non-ASCII characters of the worktree path become JSON \uXXXX escapes,
+  // so the marker means the same in every client encoding; JSON.parse in markerRefusal reads them back.
+  const json = JSON.stringify({ wts: m.wts, worktree: m.worktree, database: m.database, source: m.source, created: m.created });
+  return MARKER_PREFIX + json.replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 /** G3: null when the marker read from the database matches what wts recorded; else why not. */

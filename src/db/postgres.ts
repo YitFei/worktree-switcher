@@ -22,12 +22,16 @@ export function ident(name: string): string {
 }
 
 /**
- * A quoted string literal that means the same whatever standard_conforming_strings is (13d review
- * M11): an E'...' string always processes backslash escapes, so both \ and ' are doubled. Control
- * characters are refused: no value wts sends needs one (the marker is JSON, which escapes them).
+ * A quoted string literal whose meaning depends on no session setting.
+ * - standard_conforming_strings (13d review M11): an E'...' string always processes backslash
+ *   escapes, so both \ and ' are doubled.
+ * - client_encoding (review B3): in GBK, BIG5 or SJIS a byte 0x5C can be the second byte of a
+ *   character, which would eat a doubled \. Only printable ASCII is accepted, and ASCII bytes mean
+ *   the same in every client encoding; callers make outside text ASCII first (the marker escapes
+ *   non-ASCII as JSON \uXXXX). Tools also run with PGCLIENTENCODING=UTF8 (pgEnv).
  */
 export function literal(text: string): string {
-  if (/[\x00-\x1f\x7f]/.test(text)) throw new Error("a control character cannot be sent to postgres in a value");
+  if (/[^\x20-\x7e]/.test(text)) throw new Error("only printable ASCII can be sent to postgres in a value (no control or non-ASCII characters)");
   return `E'${text.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
 }
 
@@ -66,16 +70,25 @@ function endpoint(conn: Conn): { host: string; port: number } {
   return conn.docker === undefined ? { host: conn.info.host, port: conn.info.port } : { host: "127.0.0.1", port: conn.dockerPort };
 }
 
-function pwEnv(conn: Conn): Record<string, string> {
-  return conn.info.password === undefined ? {} : { PGPASSWORD: conn.info.password };
+/**
+ * The environment of every pg tool (review B3). The client encoding is pinned to UTF8: libpq sends
+ * it at connect, which overrides PGOPTIONS and an ALTER ROLE ... SET client_encoding (verified on 16
+ * in the 13d review). PGOPTIONS is set empty (in docker mode too, through -e), and in host mode
+ * every inherited PG* variable is dropped (dropEnv), so no service file, option or setting from
+ * the caller's environment reaches the session. The password only in PGPASSWORD.
+ */
+export function pgEnv(conn: Conn): Record<string, string> {
+  return { PGCLIENTENCODING: "UTF8", PGOPTIONS: "", ...(conn.info.password === undefined ? {} : { PGPASSWORD: conn.info.password }) };
 }
+const PG_ENV = /^PG/i;
 
 /** psql reading one statement from stdin, connected to `database`; -X skips ~/.psqlrc. */
 export function psqlCall(conn: Conn, database: string, statement: string): ToolCall {
   const { host, port } = endpoint(conn);
   return {
     argv: ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", String(port), "-U", conn.info.user, "-d", database, "-f", "-"],
-    env: pwEnv(conn),
+    env: pgEnv(conn),
+    dropEnv: PG_ENV,
     docker: conn.docker,
     stdin: statement,
   };
@@ -86,8 +99,8 @@ export function snapshotCalls(conn: Conn, source: string, database: string): { d
   const { host, port } = endpoint(conn);
   const who = ["-h", host, "-p", String(port), "-U", conn.info.user];
   return {
-    dump: { argv: ["pg_dump", "-Fc", "--no-owner", "--no-privileges", `--lock-wait-timeout=${LOCK_WAIT_MS}`, ...who, "-d", source], env: pwEnv(conn), docker: conn.docker },
-    restore: { argv: ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", ...who, "-d", database], env: pwEnv(conn), docker: conn.docker },
+    dump: { argv: ["pg_dump", "-Fc", "--no-owner", "--no-privileges", `--lock-wait-timeout=${LOCK_WAIT_MS}`, ...who, "-d", source], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker },
+    restore: { argv: ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", ...who, "-d", database], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker },
   };
 }
 

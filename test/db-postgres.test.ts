@@ -48,7 +48,7 @@ test("quoting (13d review M11): literals are E'...' with \\ and ' doubled; contr
   assert.equal(literal(String.raw`x\'; SELECT 'INJECTED'; --`), String.raw`E'x\\''; SELECT ''INJECTED''; --'`);
   // Without quotes in the payload: d27e290 sent 'x\''; SELECT 4242 ..., which ran the SELECT with the setting off (PR #9 proof).
   assert.equal(literal(String.raw`x\'; SELECT 4242 AS injected; --`), String.raw`E'x\\''; SELECT 4242 AS injected; --'`);
-  for (const bad of ["a\0b", "a\nb", "a\rb", "a\x1bb", "a\x7fb"]) assert.throws(() => literal(bad), /control character/, JSON.stringify(bad));
+  for (const bad of ["a\0b", "a\nb", "a\rb", "a\x1bb", "a\x7fb"]) assert.throws(() => literal(bad), /only printable ASCII/, JSON.stringify(bad));
 });
 
 test("statement builders: exact SQL for each step", () => {
@@ -95,12 +95,12 @@ test("withDatabase ({db.url}): only the database changes, in the string's own fo
 test("tool argv: host mode connects to the server, docker mode to 127.0.0.1:dockerPort inside it; the password only in PGPASSWORD", () => {
   const h = psqlCall(conn(), "app", "SELECT 1;");
   assert.deepEqual(h.argv, ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-p", "5432", "-U", "wts_app", "-d", "app", "-f", "-"]);
-  assert.deepEqual(h.env, { PGPASSWORD: PW });
+  assert.deepEqual(h.env, { PGCLIENTENCODING: "UTF8", PGOPTIONS: "", PGPASSWORD: PW });
   assert.equal(h.stdin, "SELECT 1;");
   assert.deepEqual(commandLine(h), h.argv);
 
   const d = psqlCall(conn({ docker: "dev-pg", dockerPort: 5432, info: { ...conn().info, port: 15432 } }), "app", "SELECT 1;");
-  assert.deepEqual(commandLine(d).slice(0, 7), ["docker", "exec", "-i", "-e", "PGPASSWORD", "dev-pg", "psql"]);
+  assert.deepEqual(commandLine(d).slice(0, 11), ["docker", "exec", "-i", "-e", "PGCLIENTENCODING", "-e", "PGOPTIONS", "-e", "PGPASSWORD", "dev-pg", "psql"]);
   assert.deepEqual(d.argv.slice(7, 11), ["-h", "127.0.0.1", "-p", "5432"]);
 
   const { dump, restore } = snapshotCalls(conn(), "app", "app_feat");
