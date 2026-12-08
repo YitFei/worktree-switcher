@@ -85,7 +85,7 @@ export async function serverRefusal(i: ServerRefusalInput, d: Dialect, env: Node
   } catch (e) {
     return `${(e as Error).message}; wts uses only a local Docker endpoint`; // guard:G5.2
   }
-  if (!isLocalDockerEndpoint(endpoint)) return `the Docker endpoint is not local (${endpoint.split("://")[0]}://..., from DOCKER_HOST, DOCKER_CONTEXT or the current docker context); wts uses only npipe:// or unix://`; // guard:G5.2
+  if (!isLocalDockerEndpoint(endpoint)) return `the Docker endpoint is not local (${endpoint.split("://")[0]}://..., from DOCKER_HOST, DOCKER_CONTEXT or the current docker context); wts uses only npipe:////./pipe/... or unix:///...`; // guard:G5.2
   const published = await dockerSources.hostPorts(i.docker, i.dockerPort, endpoint);
   if (!published.includes(i.port)) return `container ${i.docker} does not publish port ${i.port} of ${i.where}.from (its ${i.dockerPort}/tcp is published on ${published.join(", ") || "no port"})`; // guard:G5.3
   return null;

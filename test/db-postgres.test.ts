@@ -15,7 +15,7 @@ const conn = (over: Partial<Conn> = {}): Conn => ({
   ...over,
 });
 
-const TARGET = { container: "dev-pg", endpoint: "npipe:////./pipe/docker_engine", unset: [] };
+const TARGET = { container: "dev-pg", endpoint: "npipe:////./pipe/docker_engine", engineId: "E1", containerId: "c".repeat(64), unset: [] };
 
 let real: ToolRunner;
 let calls: { call: ToolCall; timeoutSec: number }[];
@@ -68,12 +68,12 @@ test("statement builders: exact SQL for each step", () => {
 });
 
 test("G1 probe verdict: superuser, owner, member of the owner, CREATEROLE before 16 can drop; others cannot", () => {
-  assert.equal(probeVerdict("true|true|false|postgres|160004", "wts_app", "app"), "wts_app is a superuser");
-  assert.equal(probeVerdict("false|true|false|wts_app|160004", "wts_app", "app"), "wts_app owns app");
-  assert.equal(probeVerdict("false|true|false|app_owner|160004", "wts_app", "app"), "wts_app is a member of app_owner, which owns app");
-  assert.equal(probeVerdict("false|false|true|app_owner|150008", "wts_app", "app"), "wts_app has CREATEROLE, and before postgres 16 that lets it join app_owner, which owns app");
-  assert.equal(probeVerdict("false|false|true|app_owner|160004", "wts_app", "app"), null);
-  assert.equal(probeVerdict("false|false|false|app_owner|170000\n", "wts_app", "app"), null);
+  assert.equal(probeVerdict("wts_app|wts_app|true|true|false|postgres|160004", "wts_app", "app"), "wts_app is a superuser");
+  assert.equal(probeVerdict("wts_app|wts_app|false|true|false|wts_app|160004", "wts_app", "app"), "wts_app owns app");
+  assert.equal(probeVerdict("wts_app|wts_app|false|true|false|app_owner|160004", "wts_app", "app"), "wts_app is a member of app_owner, which owns app");
+  assert.equal(probeVerdict("wts_app|wts_app|false|false|true|app_owner|150008", "wts_app", "app"), "wts_app has CREATEROLE, and before postgres 16 that lets it join app_owner, which owns app");
+  assert.equal(probeVerdict("wts_app|wts_app|false|false|true|app_owner|160004", "wts_app", "app"), null);
+  assert.equal(probeVerdict("wts_app|wts_app|false|false|false|app_owner|170000\n", "wts_app", "app"), null);
   assert.throws(() => probeVerdict("", "wts_app", "app"), /source database app not found/);
 });
 
@@ -97,7 +97,7 @@ test("withDatabase ({db.url}): only the database changes, in the string's own fo
 test("tool argv: host mode connects to the server, docker mode to 127.0.0.1:dockerPort inside it; the password only in PGPASSWORD", () => {
   const h = psqlCall(conn(), "app", "SELECT 1;");
   assert.deepEqual(h.argv, ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-p", "5432", "-U", "wts_app", "-d", "app", "-f", "-"]);
-  assert.deepEqual(h.env, { PGCLIENTENCODING: "UTF8", PGOPTIONS: "-c search_path=pg_catalog", PGPASSWORD: PW });
+  assert.deepEqual(h.env, { PGCLIENTENCODING: "UTF8", PGOPTIONS: "-c search_path=pg_catalog -c role=none", PGPASSWORD: PW });
   assert.equal(h.stdin, "SELECT 1;");
   assert.deepEqual(commandLine(h), h.argv);
 
@@ -130,10 +130,10 @@ test("a statement about the admin string's own database connects to postgres ins
 });
 
 test("canDropSource runs the probe as the admin role and returns its verdict", async () => {
-  answers = ["false|true|false|app_owner|160004"];
+  answers = ["wts_app|wts_app|false|true|false|app_owner|160004"];
   assert.equal(await postgres.canDropSource(conn(), "app"), "wts_app is a member of app_owner, which owns app");
   assert.equal(calls[0].call.stdin, sql.probe("app"));
-  answers = ["false|false|false|app_owner|160004"];
+  answers = ["wts_app|wts_app|false|false|false|app_owner|160004"];
   assert.equal(await postgres.canDropSource(conn(), "app"), null);
 });
 

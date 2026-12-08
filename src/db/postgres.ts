@@ -44,21 +44,31 @@ export const sql = {
   readComment: (db: string) => `SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '') || '|' || (pg_catalog.shobj_description(oid, 'pg_database') IS NULL)::pg_catalog.text FROM pg_catalog.pg_database WHERE datname = ${literal(db)};`,
   drop: (db: string, force: boolean) => `DROP DATABASE ${ident(db)}${force ? " WITH (FORCE)" : ""};`,
   /**
-   * G1 probe (6a): one row, `super|member|createrole|owner|server_version_num` for the source. The
+   * G1 probe (6a): one row, `session_user|current_user|super|member|createrole|owner|server_version_num`
+   * for the source; the two user names show a role the session switched to (review B7). The
    * role can drop or alter the source when it is a superuser or a member of the owner's role
    * (membership grants the owner's rights, inferred; 13f proves it in CI); before postgres 16 a
    * CREATEROLE role can make itself a member of any non-superuser role.
    */
   probe: (source: string) =>
-    "SELECT r.rolsuper::pg_catalog.text || '|' || pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')::pg_catalog.text || '|' || r.rolcreaterole::pg_catalog.text || '|' || pg_catalog.pg_get_userbyid(d.datdba) || '|' || pg_catalog.current_setting('server_version_num') " +
+    "SELECT session_user || '|' || current_user || '|' || r.rolsuper::pg_catalog.text || '|' || pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')::pg_catalog.text || '|' || r.rolcreaterole::pg_catalog.text || '|' || pg_catalog.pg_get_userbyid(d.datdba) || '|' || pg_catalog.current_setting('server_version_num') " +
     `FROM pg_catalog.pg_database d, pg_catalog.pg_roles r WHERE d.datname = ${literal(source)} AND r.rolname = current_user;`,
   serverVersion: () => "SELECT pg_catalog.current_setting('server_version_num');",
 };
 
-/** Why the probe's answer means the role can drop or alter `source`, or null when it cannot. */
+/**
+ * Why the probe's answer means the role can drop or alter `source`, or null when it cannot. Null
+ * only for an answer that says so in full: a row of another shape, a value that is not true/false,
+ * or a session that runs as another role than `user` is a reason too, never a pass (review B7).
+ */
 export function probeVerdict(row: string, user: string, source: string): string | null {
-  const [sup, member, createrole, owner, version] = row.trim().split("|");
-  if (owner === undefined || version === undefined) throw new Error(`source database ${source} not found on the server (or the probe could not read it)`);
+  const text = row.trim();
+  if (text === "") throw new Error(`source database ${source} not found on the server (or the probe could not read it)`);
+  const parts = text.split("|");
+  const [session, current, sup, member, createrole, owner, version] = parts;
+  const bool = (v: string | undefined) => v === "true" || v === "false";
+  if (parts.length !== 7 || !bool(sup) || !bool(member) || !bool(createrole) || !/^\d+$/.test(version ?? "")) return `the G1 probe gave an answer wts cannot read (${text.slice(0, 80)})`;
+  if (session !== user || current !== user) return `the session runs as ${current} (logged in as ${session}), not as ${user}: a database or role setting changed the role`;
   if (sup === "true") return `${user} is a superuser`;
   if (member === "true") return owner === user ? `${user} owns ${source}` : `${user} is a member of ${owner}, which owns ${source}`;
   if (createrole === "true" && Number(version) < 160000) return `${user} has CREATEROLE, and before postgres 16 that lets it join ${owner}, which owns ${source}`;
@@ -73,9 +83,10 @@ function endpoint(conn: Conn): { host: string; port: number } {
 /**
  * The environment of every pg tool (review B3). The client encoding is pinned to UTF8: libpq sends
  * it at connect, which overrides PGOPTIONS and an ALTER ROLE ... SET client_encoding (verified on 16
- * in the 13d review). PGOPTIONS pins search_path to pg_catalog (review B4): a startup option beats
- * ALTER DATABASE/ROLE ... SET search_path, so a database owner cannot shadow pg_catalog functions,
- * types or operators with objects in their own schema while wts runs as a stronger role; every
+ * in the 13d review). PGOPTIONS (PG_OPTIONS) pins search_path to pg_catalog (review B4) and role to
+ * none (review B7): a startup option beats ALTER DATABASE/ROLE ... SET, so a database owner can
+ * neither shadow pg_catalog functions, types or operators with objects in their own schema while
+ * wts runs as a stronger role, nor make the session act as a role of their choosing; every
  * function and type in the statements is also written pg_catalog.x. Every other PG* variable is
  * removed: inherited ones on the host (dropEnv), the container's own with `env -u` (review M13),
  * so no service file, option or setting from either environment reaches the session. The password
@@ -85,8 +96,12 @@ export function pgEnv(conn: Conn): Record<string, string> {
   return { PGCLIENTENCODING: "UTF8", PGOPTIONS: PG_OPTIONS, ...(conn.info.password === undefined ? {} : { PGPASSWORD: conn.info.password }) };
 }
 const PG_ENV = /^PG/i;
-/** The one session option every pg tool starts with (review B4). */
-export const PG_OPTIONS = "-c search_path=pg_catalog";
+/**
+ * The session options every pg tool starts with: settings a database or role owner can store with
+ * ALTER DATABASE/ROLE ... SET that change how names resolve (search_path, review B4) or who runs
+ * (role, review B7). A startup option beats those stored settings.
+ */
+export const PG_OPTIONS = "-c search_path=pg_catalog -c role=none";
 
 /** psql reading one statement from stdin, connected to `database`; -X skips ~/.psqlrc. */
 export function psqlCall(conn: Conn, database: string, statement: string): ToolCall {

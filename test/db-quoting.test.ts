@@ -127,7 +127,7 @@ test("the scanner can say no: the quoting before the fix (raw CJK, \\ doubled) e
 test("B3/B4: every pg tool runs with PGCLIENTENCODING=UTF8 and search_path pinned to pg_catalog; inherited PG* variables are dropped (host) and passed by name only (docker)", () => {
   const PW = "pw-123";
   const host: Conn = { url: "", info: { host: "localhost", port: 5432, database: "app", user: "wts_app", password: PW }, dockerPort: 5432 };
-  const docker: Conn = { ...host, docker: "dev-pg", dockerTarget: { container: "dev-pg", endpoint: "npipe:////./pipe/docker_engine", unset: [] } };
+  const docker: Conn = { ...host, docker: "dev-pg", dockerTarget: { container: "dev-pg", endpoint: "npipe:////./pipe/docker_engine", engineId: "E1", containerId: "c".repeat(64), unset: [] } };
   const inherited = { PATH: "x", PGCLIENTENCODING: "GBK", PGOPTIONS: "-c backslash_quote=on", PGSERVICE: "evil", pgsslmode: "disable" };
   for (const conn of [host, docker]) {
     const { dump, restore } = snapshotCalls(conn, "app", "app_feat");
@@ -135,7 +135,7 @@ test("B3/B4: every pg tool runs with PGCLIENTENCODING=UTF8 and search_path pinne
       assert.deepEqual(call.env, pgEnv(conn));
       const env = toolEnv(call, inherited);
       assert.equal(env.PGCLIENTENCODING, "UTF8");
-      assert.equal(env.PGOPTIONS, "-c search_path=pg_catalog");
+      assert.equal(env.PGOPTIONS, "-c search_path=pg_catalog -c role=none");
       assert.equal(env.PGPASSWORD, PW);
       assert.equal(env.PGSERVICE, undefined);
       assert.equal(env.pgsslmode, undefined);

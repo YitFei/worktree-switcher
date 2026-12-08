@@ -93,9 +93,15 @@ const ENV_KEYS = ["WTS_T_FROM", "WTS_T_ADMIN", "DOCKER_HOST", "DOCKER_CONTEXT"];
  * 29.0.1 in the 13d B5 fix): DOCKER_HOST first, then DOCKER_CONTEXT, then the current context.
  */
 const REMOTE_CONTEXT = "tcp://10.0.0.5:2376";
+/** The engine and container the fake docker answers with; a test changes them to play another daemon. */
+const ENGINE = "ff200dda-d1d4-4e9c-ab5d-dde00aaaa554";
+const CID = "79cf4d446736".padEnd(64, "0");
+let engineNow = ENGINE;
+let cidNow = CID;
 const fakeDockerCli: typeof dockerSources.cli = (args, env) => {
   if (args[0] === "context") return `${env.DOCKER_HOST ?? (env.DOCKER_CONTEXT === "remote" ? REMOTE_CONTEXT : "npipe:////./pipe/docker_engine")}\n`;
-  if (args[2] === "inspect") return "PATH\nPGDATA\n";
+  if (args[2] === "info") return `${engineNow}\n`;
+  if (args[2] === "inspect") return `${cidNow}\nPATH\nPGDATA\n`;
   throw new Error(`unexpected docker call: ${args.join(" ")}`);
 };
 let saved: Record<string, string | undefined> = {};
@@ -108,6 +114,8 @@ beforeEach(() => {
   delete process.env.DOCKER_HOST;
   delete process.env.DOCKER_CONTEXT;
   dockerSources.cli = fakeDockerCli;
+  engineNow = ENGINE;
+  cidNow = CID;
   envSources.userEnv = () => undefined;
   dockerSources.hostPorts = async () => [5432];
   server = new FakeServer();
@@ -300,15 +308,25 @@ test("the from variable not set: create names it, nothing created or recorded", 
   assert.equal(readResourceMap(store.dir)[a], undefined);
 });
 
-test("G1 probe (0f): a role that can drop the source stops create before the write-ahead record; guard wts skips the probe", async () => {
+test("G1 probe (0f, review B6): a role that can drop or alter the source stops create before the write-ahead record, under guard wts too", async () => {
   const { a, store, ctx } = setup();
   server.canDrop = "it owns it";
   const r = await run(() => ensureResources(ctx(a)));
-  assert.equal(r.error?.message, 'resources.db: role wts_app can drop the source database app (it owns it). wts needs a role that cannot: run `wts db setup`, or set "guard": "wts" to accept wts-only checks');
+  assert.equal(r.error?.message, "resources.db: role wts_app can drop or alter the source database app (it owns it). wts creates and restores copies only as a role that cannot, because the source's own functions run as that role while copying: run `wts db setup`");
   assert.ok(!server.calls.includes("createDatabase app_feat_login"));
   assert.equal(readResourceMap(store.dir)[a], undefined);
 
+  // Review B6 (owner's decision): guard "wts" no longer skips the probe at create; a superuser
+  // admin is refused before anything is recorded or restored. On 229a1c0 this create went ahead.
   const w = setup({ ...DB, guard: "wts" });
+  server.canDrop = "wts_app is a superuser";
+  server.calls = [];
+  const su = await run(() => ensureResources(w.ctx(w.a)));
+  assert.equal(su.error?.message, "resources.db: role wts_app can drop or alter the source database app (wts_app is a superuser). wts creates and restores copies only as a role that cannot, because the source's own functions run as that role while copying: run `wts db setup`");
+  assert.ok(!server.calls.some((c) => /^(createDatabase|writeMarker|snapshot)/.test(c)), server.calls.join(","));
+  assert.equal(readResourceMap(w.store.dir)[w.a], undefined);
+
+  server.canDrop = null;
   const ok = await run(() => ensureResources(w.ctx(w.a)));
   assert.equal(ok.error, undefined, ok.error?.message);
 });
@@ -458,7 +476,7 @@ test("G5: a remote host is refused at create and at drop; allowHosts lets a name
 
 test("G5: docker mode refuses a Docker endpoint that is not local (DOCKER_HOST, DOCKER_CONTEXT) and a container that does not publish the from port", async () => {
   const { a, store, ctx } = setup({ ...DB, docker: "dev-pg" });
-  const notLocal = "resources.db: refusing to create app_feat_login: the Docker endpoint is not local (tcp://..., from DOCKER_HOST, DOCKER_CONTEXT or the current docker context); wts uses only npipe:// or unix://";
+  const notLocal = "resources.db: refusing to create app_feat_login: the Docker endpoint is not local (tcp://..., from DOCKER_HOST, DOCKER_CONTEXT or the current docker context); wts uses only npipe:////./pipe/... or unix:///...";
   process.env.DOCKER_HOST = "tcp://10.0.0.5:2375";
   const r = await run(() => ensureResources(ctx(a)));
   assert.equal(r.error?.message, notLocal);
@@ -498,6 +516,59 @@ test("G5: docker mode refuses a Docker endpoint that is not local (DOCKER_HOST, 
   dockerSources.hostPorts = async () => [5432];
   const ok = await run(() => dropResources(ctx(a), a, ["db"]));
   assert.equal(ok.value?.refused.length, 1, "a refused record stays refused");
+});
+
+test("G5.2 (review B8): a named pipe on another host is not local, at create and at drop", async () => {
+  const { a, store, ctx } = setup({ ...DB, docker: "dev-pg" });
+  process.env.DOCKER_HOST = "npipe:////10.255.255.1/pipe/docker_engine";
+  const r = await run(() => ensureResources(ctx(a)));
+  assert.equal(r.error?.message, "resources.db: refusing to create app_feat_login: the Docker endpoint is not local (npipe://..., from DOCKER_HOST, DOCKER_CONTEXT or the current docker context); wts uses only npipe:////./pipe/... or unix:///...");
+  assert.deepEqual(server.calls, []);
+
+  forge(store, a, { docker: "dev-pg", dockerPort: 5432, dockerEngineId: ENGINE, dockerContainerId: CID });
+  copy(store, a, "app_feat_login");
+  const d = await dropOf(ctx(a), a);
+  assert.equal(d.rec?.phase, "refused");
+  assert.deepEqual(server.calls, []);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+});
+
+test("G5.4 (review B5/B8): a copy is bound to the engine and container it was made in; another daemon or container is refused before any docker exec", async () => {
+  const { a, store, ctx } = setup({ ...DB, docker: "dev-pg" });
+  const c = await run(() => ensureResources(ctx(a)));
+  assert.equal(c.error, undefined, c.error?.message);
+  const rec = readResourceMap(store.dir)[a]?.db?.db;
+  assert.equal(rec?.dockerEngineId, ENGINE);
+  assert.equal(rec?.dockerContainerId, CID);
+
+  // A second engine behind a local endpoint (another context, same container name).
+  engineNow = "0e0e0e0e-0000-4000-8000-000000000002";
+  const e = await dropOf(ctx(a), a);
+  assert.ok(e.err.includes(`refusing to drop app_feat_login of ${a}: the Docker engine is not the one the copy was made in (engine 0e0e0e0e-000, recorded ff200dda-d1d)`), e.err.join("\n"));
+  assert.deepEqual(server.calls, [], "nothing ran on the other engine");
+  assert.equal(e.rec?.phase, "refused");
+  assert.equal(server.dbs.has("app_feat_login"), true);
+
+  // The same engine, but a container that is not the recorded one (recreated, or another one by that name).
+  engineNow = ENGINE;
+  cidNow = "1".repeat(64);
+  forge(store, a, { docker: "dev-pg", dockerPort: 5432, dockerEngineId: ENGINE, dockerContainerId: CID });
+  const k = await dropOf(ctx(a), a);
+  assert.ok(k.err.includes(`refusing to drop app_feat_login of ${a}: container dev-pg is not the one the copy was made in (id 111111111111, recorded 79cf4d446736)`), k.err.join("\n"));
+  assert.deepEqual(server.calls, []);
+
+  // A docker record without the IDs is refused too.
+  cidNow = CID;
+  forge(store, a, { docker: "dev-pg", dockerPort: 5432 });
+  const n = await dropOf(ctx(a), a);
+  assert.ok(n.err.some((l) => l.endsWith("the Docker engine is not the one the copy was made in (engine ff200dda-d1d, recorded none)")), n.err.join("\n"));
+  assert.deepEqual(server.calls, []);
+
+  // The recorded engine and container: dropped.
+  forge(store, a, { docker: "dev-pg", dockerPort: 5432, dockerEngineId: ENGINE, dockerContainerId: CID });
+  const ok = await dropOf(ctx(a), a);
+  assert.equal(ok.rec, undefined, ok.err.join("\n"));
+  assert.equal(server.dbs.has("app_feat_login"), false);
 });
 
 // ---- G6: prune lists, --yes drops; remove stays in its worktree ------------------------------
