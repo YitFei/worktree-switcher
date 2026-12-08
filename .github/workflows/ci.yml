@@ -39,7 +39,6 @@ jobs:
       WTS_CI_SUPERUSER: postgresql://postgres:ci-only-superuser@localhost:5432/postgres
       DEV_DB_URL: postgresql://app:ci-only-app@localhost:5432/app
       WTS_DB_URL: postgresql://wts_app:ci-only-wts-app@localhost:5432/app
-      WTS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -50,7 +49,10 @@ jobs:
       - run: npm run build
       - name: wts against postgres (add, setup twice, copies in docker and host mode, G1, prune, wrong password)
         run: bash test/ci/postgres.sh
+        env:
+          WTS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }} # the job context exists only in steps
       - name: live postgres tests (quoting payloads, isolation attacks, G1 probe, password delivery) and POSIX killTree
         run: node --test dist/test/db-live-postgres.test.js dist/test/kill-tree.test.js
         env:
           WTS_TEST_PG_LIVE: "1"
+          WTS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
