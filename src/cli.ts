@@ -15,6 +15,7 @@ import { assignedWithHints, runProxy } from "./commands/select.js";
 import { planPorts } from "./discover.js";
 import { proposeInit, SETUP_HINT, writeInit, type InitProposal } from "./init.js";
 import { dbOptions } from "./db/add.js";
+import { applyDbSetup, planDbSetup, setupSqlText, superuserFrom } from "./commands/db.js";
 import { setup } from "./commands/setup.js";
 import { envCommand, serviceEnv, worktreeVars } from "./commands/env.js";
 import { toDotenv } from "./env.js";
@@ -38,6 +39,8 @@ Usage (run inside any worktree that has a wts.json):
                                  forget its ports; --delete-worktree also runs git worktree remove
   wts prune [--yes]              list the resources of worktrees that no longer exist (and drops
                                  that failed before); --yes drops them and forgets their ports
+  wts prune --forget-refused     forget the records wts refused to drop, after a person checked
+                                 them; drops nothing (what they name stays on the server)
   wts logs [service] [-n 50] [-f]
   wts lock [--note "..."] [--force]
   wts unlock [--force]
@@ -56,6 +59,12 @@ Usage (run inside any worktree that has a wts.json):
       DATABASE FLAGS: --from env:NAME [--resource db] [--name app_{worktree}] [--admin env:NAME]
                       [--docker CONTAINER|none] [--docker-port N] [--allow-host HOST ...]
                       [--guard server|wts] [--timeout SEC] [--service SVC --env VAR[=key] ...]
+  wts db setup [--resource KEY] [--superuser-env NAME] [--print-sql] [--no-save-env]
+                                 once per machine: create or align the restricted role the
+                                 database resources use, save its connection to the admin
+                                 variable, check it cannot drop the source. The superuser comes
+                                 from NAME or a prompt, for this run only; --print-sql shows every
+                                 statement and changes nothing
   wts setup [--uninstall] [--dry-run] [--no-mcp] [--no-hook]
                                  register the MCP server and the agent hook in Claude Code
   wts mcp                        MCP server (stdio) for coding agents
@@ -108,6 +117,10 @@ async function main(all: string[]): Promise<void> {
       timeout: { type: "string" },
       service: { type: "string" },
       env: { type: "string", multiple: true },
+      "superuser-env": { type: "string" },
+      "print-sql": { type: "boolean", default: false },
+      "no-save-env": { type: "boolean", default: false },
+      "forget-refused": { type: "boolean", default: false },
     },
   });
   const [command, arg, arg2] = positionals;
@@ -182,13 +195,14 @@ async function main(all: string[]): Promise<void> {
     case "remove":
       return removeWorktree(loadContextWithConfig(cwd), arg, { force: values.force, deleteWorktree: values["delete-worktree"] });
     case "prune":
-      return prune(loadContextWithConfig(cwd), { yes: values.yes, dryRun: values["dry-run"] });
+      return prune(loadContextWithConfig(cwd), { yes: values.yes, dryRun: values["dry-run"], forgetRefused: values["forget-refused"] });
     case "env":
       return envCommand(loadContextWithConfig(cwd), arg, { dotenv: values.dotenv, run: rest });
     case "init":
     case "db": {
+      if (command === "db" && arg === "setup") return dbSetup(cwd, values);
       // `wts db add <type>` is `wts init --db <type>`: the same function, the same output (8a).
-      if (command === "db" && arg !== "add") throw new WtsError(`unknown command "db ${arg ?? ""}"; use wts db add <postgres|mssql|mysql> (see wts --help)`, 2);
+      if (command === "db" && arg !== "add") throw new WtsError(`unknown command "db ${arg ?? ""}"; use wts db add <postgres|mssql|mysql> or wts db setup (see wts --help)`, 2);
       if (command === "db" && !arg2) throw new WtsError("wts db add needs a type: postgres, mssql or mysql", 2);
       const db = dbOptions({
         db: command === "db" ? arg2 : values.db,
@@ -217,6 +231,22 @@ async function main(all: string[]): Promise<void> {
     default:
       throw new WtsError(`unknown command "${command}"\n\n${USAGE}`, 2);
   }
+}
+
+/** `wts db setup` (8b): plan every typed resource, then print the SQL or apply and print each line. */
+async function dbSetup(cwd: string, values: { resource?: string; "superuser-env"?: string; "print-sql": boolean; "no-save-env": boolean }): Promise<void> {
+  const plans = planDbSetup(cwd, { resource: values.resource, saveEnv: !values["no-save-env"] });
+  if (values["print-sql"]) {
+    for (const p of plans) for (const l of setupSqlText(p)) console.log(l);
+    console.log("-- (printed only; nothing was run)");
+    return;
+  }
+  const superuser = superuserFrom(values["superuser-env"]);
+  for (const p of plans) {
+    console.log(p.header);
+    await applyDbSetup(p, superuser, (l) => console.log(`  ${l.status === "warning" ? "warning: " : ""}${l.text}`));
+  }
+  console.log("done");
 }
 
 function printInit(p: InitProposal, write: boolean, overwrite: boolean): void {

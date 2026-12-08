@@ -249,7 +249,7 @@ test("rollback refused (no marker yet): recorded refused; it blocks the start, p
 
   const list = await run(() => prune(ctx(a), { yes: false, dryRun: false }));
   assert.equal(list.error, undefined);
-  assert.ok(list.out.includes(`refused db app_feat_login (postgres, localhost:5432) of ${a}: no wts marker in it (needs a person)`), list.out.join("\n"));
+  assert.ok(list.out.includes(`refused db app_feat_login (postgres, localhost:5432) of ${a}: no wts marker in it (needs a person; \`wts prune --forget-refused\` forgets it and drops nothing)`), list.out.join("\n"));
 
   server.calls = [];
   const yes = await run(() => prune(ctx(a), { yes: true, dryRun: false }));
@@ -569,6 +569,42 @@ test("G5.4 (review B5/B8): a copy is bound to the engine and container it was ma
   const ok = await dropOf(ctx(a), a);
   assert.equal(ok.rec, undefined, ok.err.join("\n"));
   assert.equal(server.dbs.has("app_feat_login"), false);
+});
+
+test("M14: a refused copy in a recreated container can be forgotten by a person with prune --forget-refused, which drops nothing", async () => {
+  const { a, b, store, ctx } = setup({ ...DB, docker: "dev-pg" });
+  assert.equal((await run(() => ensureResources(ctx(a)))).error, undefined);
+  cidNow = "1".repeat(64); // docker compose recreated the container (same volume)
+  const r = await dropOf(ctx(a), a);
+  assert.equal(r.rec?.phase, "refused");
+  // A person checks the copy and drops it by hand; prune --yes still cannot forget it (G5.4 first).
+  server.dbs.delete("app_feat_login");
+  const y = await run(() => prune(ctx(a), { yes: true, dryRun: false }));
+  assert.match(y.error?.message ?? "", /refused db of feat-login: kept for a person/);
+  assert.equal(rec(store, a)?.phase, "refused");
+  // The start of that worktree says how out.
+  const start = await run(() => ensureResources(ctx(a)));
+  assert.match(start.error?.message ?? "", /`wts prune --forget-refused` \(drops nothing\)/);
+  // The explicit way out: forgets the refused record only, no server or docker call, other records kept.
+  forge(store, b, { database: "app_other_wt" });
+  const map = readResourceMap(store.dir);
+  map[a] = { db: { ...map[a]!.db!, phase: "refused", dropError: "x" } };
+  map[b] = readResourceMap(store.dir)[b]!;
+  writeResourceMap(store.dir, map);
+  server.calls = [];
+  const docker = dockerSources.cli;
+  dockerSources.cli = () => assert.fail("no docker call");
+  const f = await run(() => prune(ctx(a), { yes: false, dryRun: false, forgetRefused: true }));
+  dockerSources.cli = docker;
+  assert.equal(f.error, undefined, f.error?.message);
+  assert.deepEqual(server.calls, []);
+  assert.equal(rec(store, a), undefined);
+  assert.equal(rec(store, b)?.db?.database, "app_other_wt", "a record that is not refused stays");
+  assert.ok(f.out.some((l) => l.startsWith("forgot refused db app_feat_login (postgres, localhost:5432, docker dev-pg) of ") && l.includes("nothing was dropped")), f.out.join("\n"));
+  assert.equal(f.out.at(-1), "forgot 1 refused record; nothing was dropped");
+  // Never with --yes.
+  const both = await run(() => prune(ctx(a), { yes: true, dryRun: false, forgetRefused: true }));
+  assert.match(both.error?.message ?? "", /does not combine with --yes/);
 });
 
 // ---- G6: prune lists, --yes drops; remove stays in its worktree ------------------------------

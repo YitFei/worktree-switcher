@@ -50,6 +50,58 @@ export interface Dialect {
   /** Copy `source` into the existing, empty `database`. Progress lines go to `log`. */
   snapshot(conn: Conn, source: string, database: string, timeoutSec: number, log: (line: string) => void): Promise<void>;
   dropDatabase(conn: Conn, database: string, opts: { force: boolean }): Promise<void>;
+  /** What `wts db setup` needs of this type (8b); a type without it cannot be set up yet. */
+  setup?: DialectSetup;
+}
+
+/** The restricted role setup makes or aligns (8b4), and what it reports about. */
+export interface SetupRequest {
+  role: string;
+  /** The role's password: from the admin variable, or generated. Never printed. */
+  password: string;
+  source: string;
+  /** The user of `from`, for the hardening warning (8b7). */
+  fromUser: string;
+  /** The `from` variable's name, for messages. */
+  fromEnv: string;
+}
+
+/** What setup read as the superuser; only the dialect that made it reads its fields. */
+export interface SetupState {
+  readonly type: DbType;
+}
+
+/** One step of 8b4. `sql` is run as the superuser; a step without it changes nothing. */
+export interface SetupStep {
+  status: "created" | "granted" | "aligned" | "unchanged";
+  text: string;
+  sql?: string;
+}
+
+/**
+ * Setup's pieces for one type (8b, G8). The flow (commands/db.ts) owns the order, the report, the
+ * superuser and every guard; the probe at the end is the dialect's `canDropSource`, the same one
+ * create runs. The builders may emit only role creation, attribute and password alignment, and
+ * GRANT: a static test refuses DROP, REVOKE, ALTER DATABASE and OWNER in any of them (G8 rule 3).
+ */
+export interface DialectSetup {
+  /** The user the superuser prompt offers (postgres / sa / root). */
+  superuserDefault: string;
+  /** 8b2: the tools exist, without a server connection; e.g. "psql, pg_dump, pg_restore 16.4". */
+  toolVersions(conn: Conn): Promise<string>;
+  /**
+   * 8b3, 8b4, 8b7, read-only as the superuser (connected to the source database). Throws when the
+   * connection lacks the rights setup needs or the server is too old.
+   */
+  inspect(su: Conn, req: SetupRequest): Promise<SetupState>;
+  /** 8b4: the steps from that state, in order. Pure. Throws to refuse an existing role it must not adopt (G8 rule 4). */
+  plan(state: SetupState, req: SetupRequest): SetupStep[];
+  /** Runs one step's statement as the superuser. */
+  execute(su: Conn, statement: string): Promise<void>;
+  /** 8b7: warnings, nothing changed. */
+  warnings(state: SetupState, req: SetupRequest): string[];
+  /** `--print-sql`: every statement setup may run, conditions as comments, the password as a placeholder. Pure. */
+  printSql(req: Omit<SetupRequest, "password">): string[];
 }
 
 /** The dialect of each type. A type without one loads from wts.json but cannot be created yet. */

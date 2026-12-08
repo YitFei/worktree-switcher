@@ -109,6 +109,33 @@ export function replaceDatabase(conn: string, database: string): string {
   return out.join(";");
 }
 
+/**
+ * `conn` with only the user and password replaced, in its own format: the restricted role's
+ * connection that `wts db setup` saves (8b5), built from `from`. The caller parsed `conn` first; the
+ * result is parsed again by the caller and must give back the same fields.
+ */
+export function replaceCredentials(type: DbType, conn: string, user: string, password: string): string {
+  const text = conn.trim();
+  const scheme = /^([a-z][a-z0-9+.-]*:\/\/)/i.exec(text)?.[1];
+  if (scheme) {
+    const at = text.lastIndexOf("@");
+    const rest = at < 0 ? text.slice(scheme.length) : text.slice(at + 1);
+    return `${scheme}${encodeURIComponent(user)}:${encodeURIComponent(password)}@${rest}`;
+  }
+  const quote = (v: string) => (/^[^;"'\s=]+$/.test(v) ? v : `"${v.replace(/"/g, '""')}"`);
+  const want: [string[], string, string][] = [
+    [USER_KEYS, type === "postgres" ? "Username" : "User ID", user],
+    [PASSWORD_KEYS, "Password", password],
+  ];
+  const parts = splitPairs(text).filter((p) => p.trim() !== "");
+  for (const [keys, key, value] of want) {
+    const i = parts.findIndex((p) => p.includes("=") && keys.includes(p.slice(0, p.indexOf("=")).trim().toLowerCase()));
+    if (i < 0) parts.push(`${key}=${quote(value)}`);
+    else parts[i] = `${parts[i].slice(0, parts[i].indexOf("=") + 1)}${quote(value)}`;
+  }
+  return parts.join(";");
+}
+
 /** The ;-separated pairs of a Key=Value string, quoted values kept whole. */
 function splitPairs(text: string): string[] {
   const parts: string[] = [];

@@ -16,11 +16,12 @@ export const DOCKER_ENDPOINT_ENV = /^DOCKER_(HOST|CONTEXT|CONFIG|TLS|TLS_VERIFY|
 
 /**
  * A Docker endpoint on this machine: a named pipe of the local server, `npipe:////./pipe/<name>`
- * (never `npipe:////<host>/pipe/...`, which docker opens over SMB: review B8), or a unix socket
- * path, `unix:///<path>`.
+ * (never `npipe:////<host>/pipe/...`, which docker opens over SMB: review B8), or a plain unix
+ * socket path, `unix:///<path>`: never `unix:////<host>/...` nor a path with a backslash, which on
+ * Windows can name a share on another host (13d review M15).
  */
 export function isLocalDockerEndpoint(endpoint: string): boolean {
-  return /^npipe:\/\/\/\/\.\/pipe\/[^/\\]+$/i.test(endpoint) || /^unix:\/\/\/\S+$/.test(endpoint);
+  return /^npipe:\/\/\/\/\.\/pipe\/[^/\\]+$/i.test(endpoint) || /^unix:\/\/\/(?!\/)[^\s\\]+$/.test(endpoint);
 }
 
 /** Runs the docker CLI and returns stdout; throws when docker fails. Replaced by tests. */
