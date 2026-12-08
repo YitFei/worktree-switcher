@@ -90,6 +90,7 @@ function fakeDialect(s: FakeServer): Dialect {
 const ENV_KEYS = ["WTS_T_FROM", "WTS_T_ADMIN", "DOCKER_HOST"];
 let saved: Record<string, string | undefined> = {};
 let server: FakeServer;
+const realPostgres = DIALECTS.postgres;
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
   process.env.WTS_T_FROM = FROM;
@@ -105,7 +106,7 @@ afterEach(() => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
-  delete DIALECTS.postgres;
+  DIALECTS.postgres = realPostgres;
 });
 
 const DB = { type: "postgres", from: "env:WTS_T_FROM", admin: "env:WTS_T_ADMIN", name: "app_{worktree}" };
@@ -362,7 +363,29 @@ test("G3: a matching marker drops the recorded database and forgets the record",
   assert.ok(d.out.includes("dropped db"));
 });
 
-// ---- G4: hard refusals (no server call) ------------------------------------------------------
+test("G1 at drop (13b review M7): a role that can drop the source drops nothing; the record waits for prune; guard wts skips the probe", async () => {
+  const { a, store, ctx } = setup();
+  forge(store, a, {});
+  copy(store, a, "app_feat_login");
+  server.canDrop = "wts_app is a member of app, which owns app";
+  const d = await dropOf(ctx(a), a);
+  assert.ok(server.calls.includes("canDropSource app"), server.calls.join(","));
+  assert.ok(!server.calls.some((c) => /^(readMarker|dropDatabase)/.test(c)), server.calls.join(","));
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.ok(d.rec?.removing);
+  assert.notEqual(d.rec?.phase, "refused");
+  assert.equal(d.rec?.dropError, 'role wts_app can drop the source database app (wts_app is a member of app, which owns app); wts drops only as a role that cannot. Run `wts db setup`, or set "guard": "wts"');
+
+  const w = setup({ ...DB, guard: "wts" });
+  forge(w.store, w.a, {});
+  copy(w.store, w.a, "app_feat_login");
+  const dw = await dropOf(w.ctx(w.a), w.a);
+  assert.ok(!server.calls.includes("canDropSource app"), server.calls.join(","));
+  assert.equal(dw.rec, undefined);
+  assert.equal(server.dbs.has("app_feat_login"), false);
+});
+
+// ---- G4: hard refusals (no server call)------------------------------------------------------
 
 const G4_CASES: [string, Partial<NonNullable<ResourceRecord["db"]>>, string, string | undefined][] = [
   ["rule 1, recorded source (0f): the current from names another database", { database: "app" }, "it is the source database (resources.db.from)", url("app", PW_FROM, "localhost", 5432, "crm")],

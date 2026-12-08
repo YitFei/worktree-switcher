@@ -1,8 +1,9 @@
 // What one database type knows (tools, SQL, marker, probe, connection-string format). The
 // database driver (driver.ts) owns the order of the steps and every guard, once for all types; a
-// dialect only does what it is asked. Dialects register in DIALECTS (postgres: slice 13d).
+// dialect only does what it is asked. Dialects register in DIALECTS (postgres: 13d; mysql 13g, mssql 13h).
 import { execFileSync } from "node:child_process";
 import type { DbType } from "../config.js";
+import { postgres } from "./postgres.js";
 
 /** A parsed connection string. `password` is kept in memory only, for redact(). */
 export interface ConnInfo {
@@ -49,7 +50,7 @@ export interface Dialect {
 }
 
 /** The dialect of each type. A type without one loads from wts.json but cannot be created yet. */
-export const DIALECTS: Partial<Record<DbType, Dialect>> = {};
+export const DIALECTS: Partial<Record<DbType, Dialect>> = { postgres };
 
 /** The host ports a container publishes for its `containerPort` (docker port). Replaced by tests. */
 export type DockerPorts = (container: string, containerPort: number) => Promise<number[]>;

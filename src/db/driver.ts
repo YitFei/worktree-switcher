@@ -155,6 +155,13 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
       return null;
     }
     if (opts.refusedBefore) return refuse(`refused before (${rec.dropError ?? "no reason recorded"}); wts never turns a refusal into a drop`); // guard:REFUSED
+    // G1 at drop (13b review M7): the role that drops must still be one that cannot drop the
+    // source. Not a refusal of this copy (its marker is not in question): the drop waits, and
+    // `wts prune --yes` retries it once the admin role is fixed.
+    if (cfg?.guard === "server") {
+      const why = await d.canDropSource(conn, db.source);
+      if (why !== null) return { failed: `role ${admin.user} can drop the source database ${db.source} (${why}); wts drops only as a role that cannot. Run \`wts db setup\`, or set "guard": "wts"`, what: db.database }; // guard:G1.drop
+    }
     const marker = await d.readMarker(conn, db.database);
     const bad = markerRefusal(marker, { wts: ctx.store.id(), worktree, database: db.database, source: db.source });
     if (bad) return refuse(bad);
