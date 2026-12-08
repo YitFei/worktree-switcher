@@ -85,6 +85,39 @@ export const databaseDriver: ResourceDriver = {
   drop: (ctx, worktree, name, rec, opts) => guardedDrop(ctx, worktree, name, rec, opts),
 
   /**
+   * `wts prune --forget-refused` for a live worktree (13e review): forget only when the copy is
+   * confirmed absent on the recorded server and, in docker mode, the recorded engine. The container
+   * may have been recreated (13d review M14), so its ID is not compared; this is one read of the
+   * catalog by name, never a drop. The same G4.0 and G5 checks as a drop come first.
+   */
+  async confirmGone(ctx, worktree, name, rec) {
+    const db = rec.db;
+    if (!db) return "its record names no database";
+    const d = DIALECTS[db.type];
+    if (!d) return `${db.type} databases are not supported by this version of wts`;
+    const cfg = current(ctx, name);
+    const secrets: string[] = [];
+    try {
+      const adminRef = adminOf(ctx, name, rec);
+      if ("refused" in adminRef) return adminRef.refused;
+      const adminUrl = resolveEnvRef(adminRef.ref);
+      if (adminUrl === undefined) return notSetMessage(envName(adminRef.ref));
+      secrets.push(adminUrl);
+      const admin = parseConn(d, adminUrl, `resources.${name}.admin`, secrets);
+      const dockerPort = db.dockerPort ?? DEFAULT_DOCKER_PORT[db.type];
+      const refusal =
+        hardRefusal({ database: db.database, source: db.source, worktree, host: db.host, port: db.port }, d, { where: `resources.${name}`, admin }) ??
+        (await serverRefusal({ where: `resources.${name}`, host: db.host, port: db.port, allowHosts: cfg?.allowHosts ?? [], docker: db.docker, dockerPort }, d));
+      if (refusal) return refusal;
+      const conn: Conn = { url: adminUrl, info: admin, docker: db.docker, dockerPort };
+      if (db.docker) conn.dockerTarget = dockerTarget(db.docker, process.env, { engineId: db.dockerEngineId, containerId: db.dockerContainerId }, { engineOnly: true });
+      return (await d.exists(conn, db.database)) ? `${db.database} still exists` : null;
+    } catch (e) {
+      return `cannot check whether ${db.database} still exists (${redact((e as Error).message, secrets)})`;
+    }
+  },
+
+  /**
    * Computed when rendered: the url carries the admin role's password, so it is never stored (7d).
    * The role comes from the current wts.json `admin`, never from the record (see adminOf).
    */

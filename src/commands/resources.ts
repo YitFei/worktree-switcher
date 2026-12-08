@@ -98,7 +98,7 @@ function checkNotRemoving(ctx: CtxWithConfig, map: ResourceMap, underLock: boole
   if (refused.length > 0) {
     const [name, rec] = refused[0];
     throw new WtsError(
-      `${names((r) => r.phase === "refused")} of this worktree: wts refused to drop it (${rec.dropError ?? "no reason recorded"}) and never will by itself; a person must look at ${driverOfRecord(rec, name).subject(name, rec)}. Once it is gone, \`wts prune --yes\` forgets the record; to forget it while it still stands, \`wts prune --forget-refused\` (drops nothing).`,
+      `${names((r) => r.phase === "refused")} of this worktree: wts refused to drop it (${rec.dropError ?? "no reason recorded"}) and never will by itself; a person must look at ${driverOfRecord(rec, name).subject(name, rec)}. Once it is gone, \`wts prune --yes\` forgets the record (when its container was recreated, \`wts prune --forget-refused\` does, once it is gone; it drops nothing).`,
     );
   }
   const removing = names((r) => Boolean(r.removing));
@@ -315,7 +315,7 @@ export interface PruneOptions {
   /** `--dry-run`: list only, even with --yes. */
   dryRun: boolean;
   /**
-   * `--forget-refused`: forget every refused record and drop nothing (13d review M14): for a copy a
+   * `--forget-refused`: forget refused records and drop nothing (13d review M14): for a copy a
    * person has looked at, e.g. one in a recreated container, which wts would refuse forever.
    */
   forgetRefused?: boolean;
@@ -328,7 +328,7 @@ export interface PruneOptions {
 export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<void> {
   if (opts.forgetRefused) {
     if (opts.yes) throw new WtsError("--forget-refused drops nothing and does not combine with --yes; run them one after the other", 2);
-    return forgetRefused(ctx);
+    return forgetRefused(ctx, !opts.dryRun);
   }
   const apply = opts.yes && !opts.dryRun;
   const map = readResourceMap(ctx.store.dir);
@@ -347,7 +347,7 @@ export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<voi
       const rec = recs[n];
       const subject = driverOfRecord(rec, n).subject(n, rec);
       const reason = why || (rec.phase === "creating" ? " (left half created)" : " (left by wts remove)");
-      if (rec.phase === "refused") console.log(`refused ${subject} of ${t.worktree}: ${rec.dropError ?? "no reason recorded"} (needs a person; \`wts prune --forget-refused\` forgets it and drops nothing)`);
+      if (rec.phase === "refused") console.log(`refused ${subject} of ${t.worktree}: ${rec.dropError ?? "no reason recorded"} (needs a person; once it is gone, \`wts prune --forget-refused\` forgets the record)`);
       else if (liveSharer(map, t.worktree, n, ctx.worktrees, targetOf(ctx, n))) console.log(`${apply ? "keeping" : "would keep"} ${subject} of ${t.worktree}${reason}: another live worktree uses the same; only forgotten`);
       else {
         toDrop++;
@@ -381,27 +381,47 @@ export async function prune(ctx: CtxWithConfig, opts: PruneOptions): Promise<voi
 }
 
 /**
- * `wts prune --forget-refused`: forget the refused records, under the lock, and touch nothing else:
- * no server or docker call, no drop, no other record, no ports. What a refused record named stays
- * wherever it is, and the message says so: a person drops it by hand if it should go.
+ * `wts prune --forget-refused`: forget refused records, under the lock, and drop nothing (13d review
+ * M14). A record is forgotten only when wts cannot lose track of a copy that way: its worktree no
+ * longer exists (the line names what may still stand, for a person to drop by hand), or its
+ * resource is confirmed gone where it was made (the driver's read-only `confirmGone`). Any other
+ * refused record is kept and the command fails saying why (13e review). `apply` false (--dry-run):
+ * the same list, nothing written.
  */
-async function forgetRefused(ctx: CtxWithConfig): Promise<void> {
-  const forgot = await withLock(ctx.store.dir, async () => {
+async function forgetRefused(ctx: CtxWithConfig, apply: boolean): Promise<void> {
+  const { forgot, kept } = await withLock(ctx.store.dir, async () => {
     const map = readResourceMap(ctx.store.dir);
-    const out: string[] = [];
+    const forgot: string[] = [];
+    const kept: string[] = [];
+    const verb = apply ? "forgot" : "would forget";
     for (const [key, recs] of Object.entries(map)) {
+      const vanished = !ctx.worktrees.some((w) => samePath(w, key));
       for (const [name, rec] of Object.entries(recs)) {
         if (rec.phase !== "refused") continue;
-        out.push(`forgot refused ${driverOfRecord(rec, name).subject(name, rec)} of ${key}; nothing was dropped: if it still exists it stays, for a person to drop by hand after checking it`);
-        delete recs[name];
+        const driver = driverOfRecord(rec, name);
+        const subject = driver.subject(name, rec);
+        if (vanished) {
+          forgot.push(`${verb} refused ${subject} of ${key} (worktree no longer exists); nothing was dropped: ${subject} may still exist, for a person to drop by hand after checking it`);
+        } else {
+          const why = driver.confirmGone ? await driver.confirmGone(ctx, key, name, rec) : "wts cannot check whether it is gone";
+          if (why !== null) {
+            kept.push(`kept refused ${subject} of ${key}: ${why}; its worktree still exists, so wts forgets it only once it is gone (a person drops it by hand, then runs this again)`);
+            continue;
+          }
+          forgot.push(`${verb} refused ${subject} of ${key}: confirmed gone where it was made; nothing was dropped`);
+        }
+        if (apply) delete recs[name];
       }
-      if (Object.keys(recs).length === 0) delete map[key];
+      if (apply && Object.keys(recs).length === 0) delete map[key];
     }
-    if (out.length > 0) writeResourceMap(ctx.store.dir, map);
-    return out;
+    if (apply && forgot.length > 0) writeResourceMap(ctx.store.dir, map);
+    return { forgot, kept };
   });
-  for (const line of forgot) console.log(line);
-  console.log(forgot.length > 0 ? `forgot ${forgot.length} refused record${forgot.length > 1 ? "s" : ""}; nothing was dropped` : "no refused records; nothing was changed");
+  for (const line of [...forgot, ...kept]) console.log(line);
+  const n = forgot.length;
+  const s = n === 1 ? "" : "s";
+  console.log(!apply ? `dry run: ${n} refused record${s} would be forgotten; nothing was changed` : n > 0 ? `forgot ${n} refused record${s}; nothing was dropped` : "no refused record forgotten; nothing was changed");
+  if (kept.length > 0) throw new WtsError(`kept ${kept.length} refused record${kept.length === 1 ? "" : "s"} of a live worktree whose resource is not confirmed gone (listed above)`, 2);
 }
 
 /** One resource operation at a time per repo (several `wts env` may start at once). */

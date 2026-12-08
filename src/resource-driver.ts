@@ -43,6 +43,12 @@ export interface ResourceDriver {
   drop(ctx: CtxWithConfig, worktree: string, name: string, rec: ResourceRecord, opts: DropOptions): Promise<DropOutcome>;
   /** The values `{<name>.<key>}` renders to for this record (`ctx`: the current wts.json). */
   values(ctx: CtxWithConfig, name: string, rec: ResourceRecord): Record<string, string>;
+  /**
+   * Read-only: null when the resource of `rec` is confirmed gone where it was made, else why that
+   * cannot be confirmed. Used by `wts prune --forget-refused` for a worktree that still exists. A kind
+   * without it can never be confirmed gone.
+   */
+  confirmGone?(ctx: CtxWithConfig, worktree: string, name: string, rec: ResourceRecord): Promise<string | null>;
   /** A short description of the record, e.g. "values: path, token". */
   describe(rec: ResourceRecord): string;
   /** What `wts prune` lists for the record, e.g. "db app_feat (postgres, localhost:5432)". */
