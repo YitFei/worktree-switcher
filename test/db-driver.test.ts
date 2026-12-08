@@ -276,9 +276,15 @@ test("0f: the admin variable not set: the setup hint, nothing created or recorde
   assert.equal(r.error?.message, "resources.db: WTS_T_ADMIN is not set. Run `wts db setup` once on this machine (it creates the restricted role and saves WTS_T_ADMIN)");
   assert.deepEqual(server.calls, []);
   assert.equal(readResourceMap(store.dir)[a], undefined);
+});
+
+test("the from variable not set: create names it, nothing created or recorded", async () => {
+  const { a, store, ctx } = setup();
   delete process.env.WTS_T_FROM;
-  process.env.WTS_T_ADMIN = ADMIN;
-  assert.equal((await run(() => ensureResources(ctx(a)))).error?.message, "resources.db: WTS_T_FROM is not set (resources.db.from: the connection string of the source database)");
+  const r = await run(() => ensureResources(ctx(a)));
+  assert.equal(r.error?.message, "resources.db: WTS_T_FROM is not set (resources.db.from: the connection string of the source database)");
+  assert.deepEqual(server.calls, []);
+  assert.equal(readResourceMap(store.dir)[a], undefined);
 });
 
 test("G1 probe (0f): a role that can drop the source stops create before the write-ahead record; guard wts skips the probe", async () => {
@@ -324,26 +330,27 @@ test("the database name is checked against the type's length limit at create (no
 
 // ---- G3: marker ----------------------------------------------------------------------------
 
-test("G3: a marker that is missing, unreadable or names another store, worktree, database or source refuses; the database stays", async () => {
-  const cases: [string, (store: Store, a: string) => string | null, string][] = [
-    ["missing", () => null, "no wts marker in it"],
-    ["unreadable", () => "wts-owner:v1:{broken", "its wts marker cannot be read"],
-    ["store", (_s, a) => formatMarker({ wts: "0000000000000000", worktree: a, database: "app_feat_login", source: "app", created: "x" }), "its wts marker names another wts store (0000000000000000); a second clone of the repo has its own"],
-    ["worktree", (s) => formatMarker({ wts: s.id(), worktree: "C:\\src\\app2\\feat", database: "app_feat_login", source: "app", created: "x" }), "its wts marker names another worktree (C:\\src\\app2\\feat)"],
-    ["database", (s, a) => formatMarker({ wts: s.id(), worktree: a, database: "app_other", source: "app", created: "x" }), "its wts marker names another database (app_other)"],
-    ["source", (s, a) => formatMarker({ wts: s.id(), worktree: a, database: "app_feat_login", source: "crm", created: "x" }), "its wts marker names another source (crm)"],
-  ];
-  for (const [what, marker, reason] of cases) {
+const G3_CASES: [string, (store: Store, a: string) => string | null, string][] = [
+  ["missing", () => null, "no wts marker in it"],
+  ["unreadable", () => "wts-owner:v1:{broken", "its wts marker cannot be read"],
+  ["store", (_s, a) => formatMarker({ wts: "0000000000000000", worktree: a, database: "app_feat_login", source: "app", created: "x" }), "its wts marker names another wts store (0000000000000000); a second clone of the repo has its own"],
+  ["worktree", (s) => formatMarker({ wts: s.id(), worktree: "C:\\src\\app2\\feat", database: "app_feat_login", source: "app", created: "x" }), "its wts marker names another worktree (C:\\src\\app2\\feat)"],
+  ["database", (s, a) => formatMarker({ wts: s.id(), worktree: a, database: "app_other", source: "app", created: "x" }), "its wts marker names another database (app_other)"],
+  ["source", (s, a) => formatMarker({ wts: s.id(), worktree: a, database: "app_feat_login", source: "crm", created: "x" }), "its wts marker names another source (crm)"],
+];
+for (const [what, marker, reason] of G3_CASES) {
+  test(`G3 (marker ${what}): refused at drop, the database stays, the record is kept as refused`, async () => {
     const { a, store, ctx } = setup();
     forge(store, a, {});
     server.dbs.set("app_feat_login", { marker: marker(store, a) });
     const d = await dropOf(ctx(a), a);
-    assert.ok(d.err.includes(`refusing to drop app_feat_login of ${a}: ${reason}`), `${what}: ${d.err.join("\n")}`);
-    assert.equal(server.dbs.has("app_feat_login"), true, what);
-    assert.equal(d.rec?.phase, "refused", what);
-    assert.equal(d.rec?.dropError, reason, what);
-  }
-});
+    assert.ok(d.err.includes(`refusing to drop app_feat_login of ${a}: ${reason}`), d.err.join("\n"));
+    assert.ok(!server.calls.some((c) => c.startsWith("dropDatabase")), server.calls.join(","));
+    assert.equal(server.dbs.has("app_feat_login"), true);
+    assert.equal(d.rec?.phase, "refused");
+    assert.equal(d.rec?.dropError, reason);
+  });
+}
 
 test("G3: a matching marker drops the recorded database and forgets the record", async () => {
   const { a, store, ctx } = setup();
@@ -357,28 +364,27 @@ test("G3: a matching marker drops the recorded database and forgets the record",
 
 // ---- G4: hard refusals (no server call) ------------------------------------------------------
 
-test("G4: each hard refusal at drop: refused, no command run, record kept", async () => {
-  const cases: [string, Partial<NonNullable<ResourceRecord["db"]>>, string, string | undefined][] = [
-    ["recorded source (0f)", { database: "app" }, "it is the source database (resources.db.from)", undefined],
-    ["source in the current from", { database: "app_feat_login", source: "crm" }, "it is the source database (resources.db.from)", url("app", PW_FROM, "localhost", 5432, "app_feat_login")],
-    ["system database", { database: "postgres" }, "it is a system database of the server", undefined],
-    ["no worktree part", { database: "app_other_wt" }, 'its name does not contain the worktree part "feat_login"', undefined],
-    ["not the template", { database: "x_feat_login" }, "its name is not resources.db.name for that worktree (app_feat_login)", undefined],
-    ["admin on another server", { port: 5433 }, "resources.db.admin and resources.db.from point at different servers", undefined],
-  ];
-  for (const [what, db, reason, from] of cases) {
+const G4_CASES: [string, Partial<NonNullable<ResourceRecord["db"]>>, string, string | undefined][] = [
+  ["rule 1, recorded source (0f): the current from names another database", { database: "app" }, "it is the source database (resources.db.from)", url("app", PW_FROM, "localhost", 5432, "crm")],
+  ["rule 1, source in the current from", { database: "app_feat_login", source: "crm" }, "it is the source database (resources.db.from)", url("app", PW_FROM, "localhost", 5432, "app_feat_login")],
+  ["rule 2, system database", { database: "postgres" }, "it is a system database of the server", undefined],
+  ["rule 3, no worktree part", { database: "app_other_wt" }, 'its name does not contain the worktree part "feat_login"', undefined],
+  ["rule 4, not the template", { database: "x_feat_login" }, "its name is not resources.db.name for that worktree (app_feat_login)", undefined],
+  ["rule 5, admin on another server", { port: 5433 }, "resources.db.admin and resources.db.from point at different servers", undefined],
+];
+for (const [what, db, reason, from] of G4_CASES) {
+  test(`G4 ${what}: refused at drop, no command run, record kept`, async () => {
     const { a, store, ctx } = setup();
     if (from) process.env.WTS_T_FROM = from;
     forge(store, a, db);
     // The target exists with a matching marker: without the guard it would be dropped.
-    for (const name of [db.database ?? "app_feat_login"]) copy(store, a, name, { source: db.source ?? "app" });
+    copy(store, a, db.database ?? "app_feat_login", { source: db.source ?? "app" });
     const d = await dropOf(ctx(a), a);
-    assert.ok(d.err.includes(`refusing to drop ${db.database ?? "app_feat_login"} of ${a}: ${reason}`), `${what}: ${d.err.join("\n")}`);
-    assert.deepEqual(server.calls, [], what);
-    assert.equal(d.rec?.phase, "refused", what);
-    process.env.WTS_T_FROM = FROM;
-  }
-});
+    assert.ok(d.err.includes(`refusing to drop ${db.database ?? "app_feat_login"} of ${a}: ${reason}`), d.err.join("\n"));
+    assert.deepEqual(server.calls, []);
+    assert.equal(d.rec?.phase, "refused");
+  });
+}
 
 test("G4 at create: admin and from on different servers are refused before anything runs", async () => {
   const { a, store, ctx } = setup();
@@ -473,6 +479,64 @@ test("G6: remove X never touches Y's records or databases", async () => {
   assert.equal(server.dbs.has("app_feat_login"), false);
   assert.equal(server.dbs.has("app_other_wt"), true);
   assert.deepEqual(Object.keys(readResourceMap(store.dir)), [b]);
+});
+
+// ---- B1: the role that drops comes from wts.json, never from the record -----------------------
+
+test("B1: a record whose adminEnv was edited (to the source owner's variable) is refused: no drop, no owner credentials to the app", async () => {
+  const { a, store, ctx } = setup();
+  forge(store, a, { adminEnv: "WTS_T_FROM" });
+  copy(store, a, "app_feat_login");
+  const reason = "its record names the admin variable WTS_T_FROM, but resources.db.admin is env:WTS_T_ADMIN; wts takes the role that drops only from wts.json";
+  const d = await dropOf(ctx(a), a);
+  assert.ok(d.err.includes(`refusing to drop app_feat_login of ${a}: ${reason}`), d.err.join("\n"));
+  assert.deepEqual(server.calls, []);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.equal(d.rec?.phase, "refused");
+
+  forge(store, a, { adminEnv: "WTS_T_FROM" }); // ready again: values must not hand out the from credentials
+  const v = await run(() => ensureResources(ctx(a)));
+  assert.equal(v.error?.message, `resources.db: ${reason}`);
+});
+
+test("B1: when wts.json no longer has the resource, the drop waits (failed, record kept) and never reads the record's variable", async () => {
+  const { a, store, ctx } = setup();
+  forge(store, a, { adminEnv: "WTS_T_FROM" });
+  copy(store, a, "app_feat_login");
+  const c = ctx(a);
+  const d = await dropOf({ ...c, config: { ...c.config, resources: {} } }, a);
+  assert.deepEqual(server.calls, []);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.ok(d.rec?.removing);
+  assert.equal(d.rec?.dropError, 'wts.json has no database resource "db" any more; wts takes the role that drops only from its admin');
+});
+
+// ---- M3: prune re-checks under the lock ------------------------------------------------------
+
+test("prune --yes does not drop a live worktree's copy whose create finished between the listing and the lock", async () => {
+  const { a, b, store, ctx } = setup();
+  forge(store, a, {}, { phase: "creating" });
+  copy(store, a, "app_feat_login");
+  const lock = path.join(store.dir, "resources.lock");
+  fs.writeFileSync(lock, String(process.pid)); // a live create holds the lock
+  const keep = { log: console.log, error: console.error };
+  const out: string[] = [];
+  console.log = console.error = (...m: unknown[]) => out.push(m.join(" "));
+  let pruning: Promise<void>;
+  try {
+    pruning = prune(ctx(b), { yes: true, dryRun: false }); // lists now, then waits for the lock
+    assert.ok(out.includes(`dropping db app_feat_login (postgres, localhost:5432) of ${a} (left half created)`), out.join("\n"));
+    const map = readResourceMap(store.dir);
+    map[a].db.phase = "ready"; // the create finishes
+    writeResourceMap(store.dir, map);
+    fs.rmSync(lock);
+    await pruning;
+  } finally {
+    Object.assign(console, keep);
+  }
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.equal(readResourceMap(store.dir)[a].db.phase, "ready");
+  assert.ok(!server.calls.some((c) => c.startsWith("dropDatabase")), server.calls.join(","));
 });
 
 // ---- redact, env resolver, store id ----------------------------------------------------------

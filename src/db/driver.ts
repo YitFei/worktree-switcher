@@ -80,12 +80,17 @@ export const databaseDriver: ResourceDriver = {
 
   drop: (ctx, worktree, name, rec, opts) => guardedDrop(ctx, worktree, name, rec, opts),
 
-  /** Computed when rendered: the url carries the admin role's password, so it is never stored (7d). */
-  values(rec) {
+  /**
+   * Computed when rendered: the url carries the admin role's password, so it is never stored (7d).
+   * The role comes from the current wts.json `admin`, never from the record (see adminOf).
+   */
+  values(ctx, name, rec) {
     const db = dbOf(rec);
-    const d = dialectOf(db.type, "resources");
-    const url = resolveEnvRef(`env:${db.adminEnv}`);
-    if (url === undefined) throw new WtsError(notSetMessage(db.adminEnv));
+    const d = dialectOf(db.type, `resources.${name}`);
+    const admin = adminOf(ctx, name, rec);
+    if ("refused" in admin) throw new WtsError(`resources.${name}: ${admin.refused}`);
+    const url = resolveEnvRef(admin.ref);
+    if (url === undefined) throw new WtsError(notSetMessage(envName(admin.ref)));
     return { name: db.database, host: db.host, port: String(db.port), user: d.parse(url).user, url: d.withDatabase(url, db.database) };
   },
 
@@ -122,8 +127,11 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
     return { refused: reason };
   };
 
-  const adminUrl = resolveEnvRef(`env:${db.adminEnv}`);
-  if (adminUrl === undefined) return { failed: notSetMessage(db.adminEnv) };
+  // The drop role comes from wts.json only (G1 must hold when resources.json is edited).
+  const adminRef = adminOf(ctx, name, rec);
+  if ("refused" in adminRef) return "failed" in adminRef ? { failed: adminRef.refused } : refuse(adminRef.refused);
+  const adminUrl = resolveEnvRef(adminRef.ref);
+  if (adminUrl === undefined) return { failed: notSetMessage(envName(adminRef.ref)) };
   let admin: ConnInfo;
   let currentSource: string | undefined;
   try {
@@ -157,6 +165,21 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
   } catch (e) {
     return { failed: redact((e as Error).message, secrets), what: db.database };
   }
+}
+
+/**
+ * The admin connection of a record: wts.json's `admin` of that resource, the role that wts db
+ * setup made unable to drop the source (G1). The record only names it, and a record that names
+ * another variable is refused: an edited resources.json must not choose the role that drops, nor
+ * the credentials the app gets. wts.json without the resource: not refused, only not possible now
+ * (`failed`), since the file may come back (a branch switch).
+ */
+function adminOf(ctx: CtxWithConfig, name: string, rec: ResourceRecord): { ref: string } | { refused: string; failed?: true } {
+  const cfg = current(ctx, name);
+  const db = dbOf(rec);
+  if (!cfg) return { refused: `wts.json has no database resource "${name}" any more; wts takes the role that drops only from its admin`, failed: true };
+  if (envName(cfg.admin) !== db.adminEnv) return { refused: `its record names the admin variable ${db.adminEnv}, but resources.${name}.admin is ${cfg.admin}; wts takes the role that drops only from wts.json` }; // guard:B1
+  return { ref: cfg.admin };
 }
 
 function asDatabase(name: string, cfg: ResourceConfig): DatabaseResourceConfig {

@@ -41,8 +41,8 @@ export interface ResourceDriver {
   create(ctx: CtxWithConfig, name: string, cfg: ResourceConfig, record: RecordHook): Promise<ResourceRecord>;
   /** Drop `name` of `worktree` as recorded in `rec`. Prints its own progress; never throws for a failed drop. */
   drop(ctx: CtxWithConfig, worktree: string, name: string, rec: ResourceRecord, opts: DropOptions): Promise<DropOutcome>;
-  /** The values `{<name>.<key>}` renders to for this record. */
-  values(rec: ResourceRecord): Record<string, string>;
+  /** The values `{<name>.<key>}` renders to for this record (`ctx`: the current wts.json). */
+  values(ctx: CtxWithConfig, name: string, rec: ResourceRecord): Record<string, string>;
   /** A short description of the record, e.g. "values: path, token". */
   describe(rec: ResourceRecord): string;
   /** What `wts prune` lists for the record, e.g. "db app_feat (postgres, localhost:5432)". */

@@ -52,7 +52,7 @@ function driverOfRecord(rec: ResourceRecord, name: string): ResourceDriver {
 export async function ensureResources(ctx: CtxWithConfig): Promise<Record<string, Record<string, string>>> {
   const names = Object.keys(ctx.config.resources);
   if (names.length === 0) return {};
-  const valuesOf = (map: ResourceMap) => Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).map(([n, r]) => [n, driverOfRecord(r, n).values(r)]));
+  const valuesOf = (map: ResourceMap) => Object.fromEntries(Object.entries(recordsOf(map, ctx.current)).map(([n, r]) => [n, driverOfRecord(r, n).values(ctx, n, r)]));
   // A record still "creating" is not there yet: another wts may be creating it (wait for the lock).
   const missing = (map: ResourceMap) => names.filter((n) => !recordsOf(map, ctx.current)[n] || recordsOf(map, ctx.current)[n].phase === "creating");
 

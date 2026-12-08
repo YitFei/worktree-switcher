@@ -60,7 +60,7 @@ export const commandDriver: ResourceDriver = {
     return error === null ? null : { failed: error, what: cmd };
   },
 
-  values: (rec) => rec.values,
+  values: (_ctx, _name, rec) => rec.values,
 
   subject: (name) => name,
 
