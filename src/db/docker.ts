@@ -16,11 +16,12 @@ export const DOCKER_ENDPOINT_ENV = /^DOCKER_(HOST|CONTEXT|CONFIG|TLS|TLS_VERIFY|
 
 /**
  * A Docker endpoint on this machine: a named pipe of the local server, `npipe:////./pipe/<name>`
- * (never `npipe:////<host>/pipe/...`, which docker opens over SMB: review B8), or a unix socket
- * path, `unix:///<path>`.
+ * (never `npipe:////<host>/pipe/...`, which docker opens over SMB: review B8), or a plain unix
+ * socket path, `unix:///<path>`: never `unix:////<host>/...` nor a path with a backslash, which on
+ * Windows can name a share on another host (13d review M15).
  */
 export function isLocalDockerEndpoint(endpoint: string): boolean {
-  return /^npipe:\/\/\/\/\.\/pipe\/[^/\\]+$/i.test(endpoint) || /^unix:\/\/\/\S+$/.test(endpoint);
+  return /^npipe:\/\/\/\/\.\/pipe\/[^/\\]+$/i.test(endpoint) || /^unix:\/\/\/(?!\/)[^\s\\]+$/.test(endpoint);
 }
 
 /** Runs the docker CLI and returns stdout; throws when docker fails. Replaced by tests. */
@@ -96,7 +97,7 @@ export class DockerMismatch extends Error {}
  * gives no IDs; with `expect` (the IDs in the record), throws DockerMismatch when the engine or the
  * container is not the one the copy was made in, or the record has no IDs.
  */
-export function dockerTarget(container: string, env: NodeJS.ProcessEnv = process.env, expect?: Partial<DockerIds>): DockerTarget {
+export function dockerTarget(container: string, env: NodeJS.ProcessEnv = process.env, expect?: Partial<DockerIds>, opts: { engineOnly?: boolean } = {}): DockerTarget {
   const endpoint = dockerEndpoint(env);
   if (!isLocalDockerEndpoint(endpoint)) throw new Error(`the Docker endpoint is not local (${endpoint.split("://")[0]}://...)`);
   let engineId: string;
@@ -110,7 +111,8 @@ export function dockerTarget(container: string, env: NodeJS.ProcessEnv = process
   if (!/^[\w:.-]+$/.test(engineId) || !/^[0-9a-f]{64}$/.test(c.id)) throw new Error(`docker gave no engine ID or container ID for ${container}`);
   if (expect) {
     if (expect.engineId !== engineId) throw new DockerMismatch(`the Docker engine is not the one the copy was made in (engine ${short(engineId)}, recorded ${short(expect.engineId)})`); // guard:G5.4
-    if (expect.containerId !== c.id) throw new DockerMismatch(`container ${container} is not the one the copy was made in (id ${short(c.id)}, recorded ${short(expect.containerId)})`); // guard:G5.4
+    // engineOnly: a read-only existence check after a recreate (prune --forget-refused), never a drop.
+    if (!opts.engineOnly && expect.containerId !== c.id) throw new DockerMismatch(`container ${container} is not the one the copy was made in (id ${short(c.id)}, recorded ${short(expect.containerId)})`); // guard:G5.4
   }
   return { container, endpoint, engineId, containerId: c.id, unset: c.envNames.filter((n) => /^PG/i.test(n)) };
 }

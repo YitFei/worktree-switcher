@@ -22,8 +22,28 @@ export const readWindowsUserEnv: UserEnvReader = (name) => {
   return undefined;
 };
 
-/** Replaced by tests; the real reader everywhere else. */
-export const envSources: { userEnv: UserEnvReader } = { userEnv: readWindowsUserEnv };
+/** Writes a variable to the user's saved environment. */
+export type UserEnvWriter = (name: string, value: string) => void;
+
+/**
+ * Windows: [Environment]::SetEnvironmentVariable with the User target (decision 7h). The value goes
+ * over stdin and the name through the child's environment, never argv, and nothing is printed.
+ */
+export const writeWindowsUserEnv: UserEnvWriter = (name, value) => {
+  if (process.platform !== "win32") throw new Error("saving to the user environment works on Windows only; set the variable yourself and pass --no-save-env");
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`not a variable name: ${name}`);
+  if (!/^[\x20-\x7e]+$/.test(value)) throw new Error("only a printable ASCII value can be saved");
+  execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "[Environment]::SetEnvironmentVariable($env:WTS_SAVE_NAME, [Console]::In.ReadToEnd(), 'User')"], {
+    input: value,
+    env: { ...process.env, WTS_SAVE_NAME: name },
+    stdio: ["pipe", "ignore", "pipe"],
+    windowsHide: true,
+    timeout: 60_000,
+  });
+};
+
+/** Replaced by tests; the real reader and writer everywhere else. */
+export const envSources: { userEnv: UserEnvReader; saveUserEnv: UserEnvWriter } = { userEnv: readWindowsUserEnv, saveUserEnv: writeWindowsUserEnv };
 
 /** The variable name of an "env:NAME" reference. */
 export function envName(ref: string): string {

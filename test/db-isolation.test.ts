@@ -64,6 +64,13 @@ test("B8: only the local server's named pipes and unix sockets are local endpoin
   }
 });
 
+test("M15: a unix endpoint is a plain local socket path, never a host or a share", () => {
+  for (const no of ["unix:////10.255.255.1/share/docker.sock", "unix:///\\\\10.255.255.1\\share\\docker.sock", "unix:////host/docker.sock", "unix:///C:\\docker.sock"]) {
+    assert.equal(isLocalDockerEndpoint(no), false, no);
+  }
+  assert.equal(isLocalDockerEndpoint("unix:///var/run/docker.sock"), true);
+});
+
 test("B4: every function, type and catalog name in a statement is written pg_catalog.x", () => {
   for (const s of STATEMENTS) {
     const code = s.replace(/E?'(?:[^']|'')*'/g, "''"); // literals carry values, not names
