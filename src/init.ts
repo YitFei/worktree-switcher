@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { CONFIG_FILE, parseConfig, type Mode } from "./config.js";
+import { addDatabase, listContainers, type DbFacts, type DbOptions } from "./db/add.js";
 import { WtsError } from "./errors.js";
 import { commonDir, worktreeRoot } from "./git.js";
 import { rememberRepo } from "./repos.js";
@@ -32,7 +33,23 @@ export interface InitProposal {
   config: Record<string, unknown> | null;
   json: string;
   notes: string[];
+  /** The resource key the database step added; absent when there was no database step. */
+  database?: string;
 }
+
+export interface InitOptions {
+  /** run or proxy; required unless the database step adds to an existing wts.json (7l). */
+  mode?: string;
+  /** The database step (8a); see dbOptions in db/add.ts. */
+  db?: DbOptions;
+  /** With db: replace that resource and env entry (never the whole file). */
+  overwrite?: boolean;
+  /** For tests: what the database step would otherwise read from this machine. */
+  facts?: DbFacts;
+}
+
+export const MODE_REQUIRED = "--mode run or --mode proxy is required (your choice: see README)";
+export const SETUP_HINT = "next, once per machine: wts db setup";
 
 function trackedFiles(root: string): string[] {
   try {
@@ -171,31 +188,76 @@ export function buildConfig(mode: Mode, services: Detected[]): Record<string, un
   return config;
 }
 
-/** JSON with one line per service, like the hand-written examples. */
+/** Keys whose entries get one line each, like the hand-written examples. */
+const BLOCKS = new Set(["resources", "services"]);
+
+/** JSON with one line per service and per resource, like the hand-written examples. Key order is kept. */
 export function formatConfig(config: Record<string, unknown>): string {
-  const { services, ...top } = config as { services: Record<string, unknown> } & Record<string, unknown>;
-  const lines = Object.entries(top).map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)},`);
-  const inline = (o: Record<string, unknown>) => `{ ${Object.entries(o).map(([k, x]) => `${JSON.stringify(k)}: ${JSON.stringify(x)}`).join(", ")} }`;
-  const svc = Object.entries(services).map(([k, v], i, all) => `    ${JSON.stringify(k)}: ${inline(v as Record<string, unknown>)}${i < all.length - 1 ? "," : ""}`);
-  return ["{", ...lines, '  "services": {', ...svc, "  }", "}", ""].join("\n");
+  const inline = (x: unknown): string =>
+    typeof x === "object" && x !== null && !Array.isArray(x)
+      ? `{ ${Object.entries(x).map(([k, v]) => `${JSON.stringify(k)}: ${inline(v)}`).join(", ")} }`
+      : JSON.stringify(x);
+  const entries = Object.entries(config);
+  const lines = entries.flatMap(([k, v], i) => {
+    const comma = i < entries.length - 1 ? "," : "";
+    if (!BLOCKS.has(k) || typeof v !== "object" || v === null) return [`  ${JSON.stringify(k)}: ${JSON.stringify(v)}${comma}`];
+    const inner = Object.entries(v as Record<string, unknown>).map(([n, x], j, all) => `    ${JSON.stringify(n)}: ${inline(x)}${j < all.length - 1 ? "," : ""}`);
+    return [`  ${JSON.stringify(k)}: {`, ...inner, `  }${comma}`];
+  });
+  return ["{", ...lines, "}", ""].join("\n");
 }
 
-export function proposeInit(cwd: string, mode: Mode): InitProposal {
+/**
+ * `wts init` and `wts db add` (one function, design 8a/8c). Without db: today's init, detect and
+ * propose. With db and no wts.json: the same detection, then the database step on that candidate.
+ * With db and a wts.json: the database step on the file; its mode and services stay.
+ */
+export function proposeInit(cwd: string, opts: Mode | InitOptions): InitProposal {
+  const { mode, db, overwrite = false, facts } = typeof opts === "string" ? { mode: opts } : opts;
   const root = worktreeRoot(cwd);
   const file = path.join(root, CONFIG_FILE);
+  const exists = fs.existsSync(file);
+  if (db && exists) {
+    const text = fs.readFileSync(file, "utf8");
+    const current = parseConfig(text, file); // the file as it is must load, as at load time
+    const notes = mode === undefined ? [] : [`${CONFIG_FILE} exists: it keeps its mode and services (--mode ignored)`];
+    return withDatabase({ mode: current.mode, root, file, exists, services: [], notes }, JSON.parse(text), db, facts, { overwrite, detected: false });
+  }
+  if (mode !== "run" && mode !== "proxy") throw new WtsError(MODE_REQUIRED, 2);
   const { services, notes } = detect(root);
   const config = buildConfig(mode, services);
-  if (!config) notes.push("no dev servers detected (looked for package.json dev/start scripts and .NET launchSettings.json); write wts.json by hand.");
+  if (!config) {
+    if (db) throw new WtsError("nothing to write: no dev servers detected", 2);
+    notes.push("no dev servers detected (looked for package.json dev/start scripts and .NET launchSettings.json); write wts.json by hand.");
+  }
   if (mode === "proxy") {
     for (const s of services.filter((x) => x.port !== null)) notes.push(`proxy mode, ${s.name}: start it yourself in ${s.dir} with: ${s.proxyHint}`);
     notes.push("then run `wts watch` (or `wts proxy`) once; it holds the fixed ports and forwards them to the selected worktree.");
   }
-  return { mode, root, file, exists: fs.existsSync(file), services, config, json: config ? formatConfig(config) : "", notes };
+  const base = { mode: mode as Mode, root, file, exists, services, notes };
+  if (db) return withDatabase(base, config!, db, facts, { overwrite, detected: true });
+  return { ...base, config, json: config ? formatConfig(config) : "" };
 }
 
-export function writeInit(p: InitProposal, overwrite: boolean): void {
+function withDatabase(
+  base: Omit<InitProposal, "config" | "json">,
+  candidate: Record<string, unknown>,
+  db: DbOptions,
+  facts: DbFacts | undefined,
+  ctx: { overwrite: boolean; detected: boolean },
+): InitProposal {
+  const fromVar = /^env:(.+)$/.exec(db.from ?? "")?.[1];
+  const known: DbFacts = facts ?? { fromValue: fromVar ? process.env[fromVar] : undefined };
+  if (!facts && known.fromValue !== undefined && db.docker === undefined) known.containers = listContainers();
+  const added = addDatabase(candidate, db, known, ctx);
+  parseConfig(JSON.stringify(added.config), CONFIG_FILE); // every load-time error, word for word
+  return { ...base, notes: [...base.notes, ...added.notes], config: added.config, json: formatConfig(added.config), database: db.resource };
+}
+
+export function writeInit(p: InitProposal, opts: { overwrite: boolean }): void {
   if (!p.config) throw new WtsError("nothing to write: no dev servers detected", 2);
-  if (p.exists && !overwrite) throw new WtsError(`${p.file} already exists; pass overwrite to replace it`, 2);
+  // The database step built its candidate from the file itself, so it writes without --overwrite.
+  if (p.exists && !p.database && !opts.overwrite) throw new WtsError(`${p.file} already exists; pass overwrite to replace it`, 2);
   fs.writeFileSync(p.file, p.json);
   rememberRepo(commonDir(p.root), p.root);
 }
