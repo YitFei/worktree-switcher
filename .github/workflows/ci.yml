@@ -45,7 +45,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      # package.json says "os": ["win32"] (the CLI is Windows-first); npm refuses the root package on
+      # Linux with EBADPLATFORM (first run of this job), and --force skips that platform check.
+      - run: npm ci --force
       - run: npm run build
       - name: wts against postgres (add, setup twice, copies in docker and host mode, G1, prune, wrong password)
         run: bash test/ci/postgres.sh
