@@ -13,7 +13,8 @@ import { serveMcp } from "./mcp.js";
 import { runHook } from "./hook.js";
 import { assignedWithHints, runProxy } from "./commands/select.js";
 import { planPorts } from "./discover.js";
-import { proposeInit, writeInit } from "./init.js";
+import { proposeInit, SETUP_HINT, writeInit, type InitProposal } from "./init.js";
+import { dbOptions } from "./db/add.js";
 import { setup } from "./commands/setup.js";
 import { envCommand, serviceEnv, worktreeVars } from "./commands/env.js";
 import { toDotenv } from "./env.js";
@@ -46,8 +47,15 @@ Usage (run inside any worktree that has a wts.json):
                                  in Orca, Manual (default, remembered) switches only on request
   wts restart [--force]          run mode: restart this worktree's servers
   wts focus [path]               tell a running \`wts watch\` which worktree you are on
-  wts init --mode run|proxy [--write] [--overwrite]
-                                 detect the dev servers and propose (or write) a wts.json
+  wts init --mode run|proxy [--db postgres|mssql|mysql DATABASE FLAGS] [--write] [--overwrite]
+                                 detect the dev servers and propose (or write) a wts.json;
+                                 with --db also a database per worktree (a snapshot of --from)
+  wts db add <postgres|mssql|mysql> DATABASE FLAGS [--mode run|proxy] [--write] [--overwrite]
+                                 the same as wts init --db: add the database to wts.json (or, with
+                                 no wts.json yet, run init first); --overwrite replaces only it
+      DATABASE FLAGS: --from env:NAME [--resource db] [--name app_{worktree}] [--admin env:NAME]
+                      [--docker CONTAINER|none] [--docker-port N] [--allow-host HOST ...]
+                      [--guard server|wts] [--timeout SEC] [--service SVC --env VAR[=key] ...]
   wts setup [--uninstall] [--dry-run] [--no-mcp] [--no-hook]
                                  register the MCP server and the agent hook in Claude Code
   wts mcp                        MCP server (stdio) for coding agents
@@ -88,9 +96,21 @@ async function main(all: string[]): Promise<void> {
       "no-hook": { type: "boolean", default: false },
       dotenv: { type: "boolean", default: false },
       "delete-worktree": { type: "boolean", default: false },
+      db: { type: "string" },
+      resource: { type: "string" },
+      from: { type: "string" },
+      name: { type: "string" },
+      admin: { type: "string" },
+      docker: { type: "string" },
+      "docker-port": { type: "string" },
+      "allow-host": { type: "string", multiple: true },
+      guard: { type: "string" },
+      timeout: { type: "string" },
+      service: { type: "string" },
+      env: { type: "string", multiple: true },
     },
   });
-  const [command, arg] = positionals;
+  const [command, arg, arg2] = positionals;
   const cwd = process.cwd();
 
   if (values.version) {
@@ -165,20 +185,27 @@ async function main(all: string[]): Promise<void> {
       return prune(loadContextWithConfig(cwd), { yes: values.yes, dryRun: values["dry-run"] });
     case "env":
       return envCommand(loadContextWithConfig(cwd), arg, { dotenv: values.dotenv, run: rest });
-    case "init": {
-      if (values.mode !== "run" && values.mode !== "proxy") throw new WtsError("--mode run or --mode proxy is required (your choice: see README)", 2);
-      const p = proposeInit(cwd, values.mode);
-      for (const s of p.services) console.log(`${s.name}: ${s.framework} in ${s.dir}, port ${s.port ?? "?"} (from ${s.source})`);
-      console.log("");
-      if (p.json) console.log(p.json);
-      for (const n of p.notes) console.log(`note: ${n}`);
-      if (values.write) {
-        writeInit(p, values.overwrite);
-        console.log(`wrote ${p.file}`);
-      } else if (p.json) {
-        console.log(p.exists ? `(${p.file} exists; --write --overwrite to replace it)` : "(not written; add --write)");
-      }
-      return;
+    case "init":
+    case "db": {
+      // `wts db add <type>` is `wts init --db <type>`: the same function, the same output (8a).
+      if (command === "db" && arg !== "add") throw new WtsError(`unknown command "db ${arg ?? ""}"; use wts db add <postgres|mssql|mysql> (see wts --help)`, 2);
+      if (command === "db" && !arg2) throw new WtsError("wts db add needs a type: postgres, mssql or mysql", 2);
+      const db = dbOptions({
+        db: command === "db" ? arg2 : values.db,
+        resource: values.resource,
+        from: values.from,
+        name: values.name,
+        admin: values.admin,
+        docker: values.docker,
+        dockerPort: values["docker-port"],
+        allowHosts: values["allow-host"],
+        guard: values.guard,
+        timeoutSec: values.timeout,
+        service: values.service,
+        env: values.env,
+      });
+      const p = proposeInit(cwd, { mode: values.mode, db, overwrite: values.overwrite });
+      return printInit(p, values.write, values.overwrite);
     }
     case "setup":
       return setup({ mcp: !values["no-mcp"], hook: !values["no-hook"], uninstall: values.uninstall, dryRun: values["dry-run"] });
@@ -189,6 +216,20 @@ async function main(all: string[]): Promise<void> {
       return;
     default:
       throw new WtsError(`unknown command "${command}"\n\n${USAGE}`, 2);
+  }
+}
+
+function printInit(p: InitProposal, write: boolean, overwrite: boolean): void {
+  for (const s of p.services) console.log(`${s.name}: ${s.framework} in ${s.dir}, port ${s.port ?? "?"} (from ${s.source})`);
+  console.log("");
+  if (p.json) console.log(p.json);
+  for (const n of p.notes) console.log(`note: ${n}`);
+  if (write) {
+    writeInit(p, { overwrite });
+    console.log(`wrote ${p.file}`);
+    if (p.database) console.log(SETUP_HINT);
+  } else if (p.json) {
+    console.log(p.exists && !p.database ? `(${p.file} exists; --write --overwrite to replace it)` : "(not written; add --write)");
   }
 }
 

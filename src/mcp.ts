@@ -20,6 +20,8 @@ import { listWorktrees } from "./git.js";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { proposeInit, writeInit } from "./init.js";
+import { dbOptions } from "./db/add.js";
+import { DB_TYPES } from "./config.js";
 import { allEnv, worktreeVars } from "./commands/env.js";
 
 export const INSTRUCTIONS = `wts manages the dev servers of repos that have a wts.json: the ports are fixed and only one
@@ -217,28 +219,46 @@ export function createServer(cwd = process.cwd()): McpServer {
     "wts_init",
     {
       description:
-        "Set up wts in a repo: detects the dev servers (package.json dev/start scripts, Vite config, .NET launchSettings) and proposes a wts.json for the mode the USER chose (ask them first: run or proxy). write:false (default) only shows the proposal; write:true writes wts.json after the user confirmed.",
+        "Set up wts in a repo: detects the dev servers (package.json dev/start scripts, Vite config, .NET launchSettings) and proposes a wts.json for the mode the USER chose (ask them first: run or proxy). write:false (default) only shows the proposal; write:true writes wts.json after the user confirmed. With db: also a database per worktree, a snapshot of the `from` database (the same as `wts init --db` / `wts db add` in a terminal); on a repo that has wts.json it adds only the database, and mode is not needed. After writing a database, ask the user to run `wts db setup` once in a terminal: it needs a superuser login, so there is no tool for it.",
       inputSchema: {
         ...pathArg,
-        mode: z.enum(["run", "proxy"]).describe("The mode the user chose. Ask; do not guess."),
+        mode: z.enum(["run", "proxy"]).optional().describe("The mode the user chose. Ask; do not guess. Not needed when wts.json exists and db is given."),
         write: z.boolean().default(false),
-        overwrite: z.boolean().default(false),
+        overwrite: z.boolean().default(false).describe("Without db: replace the whole wts.json. With db: replace only that resource and env entry."),
+        db: z.enum(DB_TYPES).optional().describe("Add a database per worktree of this type"),
+        resource: z.string().optional().describe('Resource key in wts.json; default "db"'),
+        from: z.string().optional().describe('"env:NAME": the variable that holds the source database connection string (required with db)'),
+        name: z.string().optional().describe('Name template with {worktree}, e.g. "app_{worktree}"; default <source>_{worktree}'),
+        admin: z.string().optional().describe('"env:NAME" of the restricted role connection; default env:WTS_<RESOURCE>_URL'),
+        docker: z.string().optional().describe('Container that runs the database tools, or "none" for host mode; default: detected'),
+        dockerPort: z.number().int().optional(),
+        allowHosts: z.array(z.string()).optional(),
+        guard: z.enum(["server", "wts"]).optional(),
+        timeoutSec: z.number().optional(),
+        service: z.string().optional().describe("Service that gets the database's values in its env"),
+        env: z.array(z.string()).optional().describe('Env entries for that service: "VAR" (the url) or "VAR=key" (name, host, port, user, url)'),
       },
     },
-    async ({ path, mode, write, overwrite }) => {
+    async ({ path, mode, write, overwrite, ...fields }) => {
       try {
-        const p = proposeInit(where(path), mode);
-        if (write) writeInit(p, overwrite);
+        const db = dbOptions(fields);
+        const p = proposeInit(where(path), { mode, db, overwrite });
+        if (write) writeInit(p, { overwrite });
         const lines = [
-          write ? `wrote ${p.file}` : p.exists ? `proposal (${p.file} already exists; overwrite:true to replace it)` : `proposal for ${p.file} (not written yet)`,
+          write
+            ? `wrote ${p.file}`
+            : p.exists && !p.database
+              ? `proposal (${p.file} already exists; overwrite:true to replace it)`
+              : `proposal for ${p.file} (not written yet)`,
           ...p.services.map((s) => `  ${s.name}: ${s.framework} in ${s.dir}, port ${s.port ?? "?"} (from ${s.source})`),
           "",
           p.json || "(no config: nothing detected)",
           ...p.notes.map((n) => `note: ${n}`),
+          ...(write && p.database ? ["next: ask the user to run `wts db setup` once on this machine, in a terminal (it needs a superuser login; there is no tool for it)"] : []),
         ];
         return {
           content: [{ type: "text" as const, text: lines.join(NL) }],
-          structuredContent: { ok: true, written: write, file: p.file, exists: p.exists, mode, services: p.services, config: p.config, notes: p.notes },
+          structuredContent: { ok: true, written: write, file: p.file, exists: p.exists, mode: p.mode, services: p.services, config: p.config, notes: p.notes, ...(p.database ? { database: p.database } : {}) },
         };
       } catch (e) {
         const refused = e instanceof WtsError && e.exitCode === 2;
