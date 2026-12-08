@@ -9,7 +9,7 @@
   - The `ResourceDriver` interface lives in `src/resource-driver.ts`. The command driver is in `src/commands/resource-command.ts`, moved from the old code with no change in behavior.
   - The flow in `src/commands/resources.ts` picks the driver through the `DRIVERS` table.
   - A typed resource loads, but its first create refuses with "database resources are not supported by this version of wts yet" and records nothing.
-- **13b is built** (PR link in the next section once opened; branch `YitFei/bobtail`):
+- **13b is built** ([PR #8](https://github.com/YitFei/worktree-switcher/pull/8)):
   - `src/db/driver.ts`: the database driver, registered as `database` in `DRIVERS`. Create: 2a checks (env vars, parse, name length, G4, G5, tools, G1 probe when `guard: "server"`, G2), 2b write-ahead `creating` record, 2c create + marker, 2d snapshot, 2e marker read back, 2f guarded rollback (dropped: record forgotten; drop failed: `removing`; refused: `refused`). Drop: G4, G5, then exists (gone: forget), refused-before (never drop), G3 marker, drop.
   - `src/db/guards.ts` (G3-G5, name folding), `src/db/dialect.ts` (the `Dialect` interface, `DIALECTS` registry, `docker port` lookup), `src/db/env-ref.ts` (`env:NAME`: process env, then HKCU\Environment), `src/db/redact.ts`.
   - `Store.id()`: `.git/wts/id`, 16 hex characters, created once.
@@ -25,7 +25,7 @@
 Build in the order of the slices (README section 13), each about 200 lines with its own proof:
 
 1. 13a: done (PR #6).
-2. 13b: done (see above). What 13d must know:
+2. 13b: done (PR #8). What 13d must know:
    - A dialect is one object in `DIALECTS` (`src/db/dialect.ts`); the driver calls only its methods. Error messages may carry the connection string: the driver redacts them, but a dialect must still never put a password on argv.
    - mssql writes its marker after RESTORE (README 6c); the skeleton writes it before the snapshot. 13h needs a dialect flag or a second marker step for that.
    - G5's container check uses `docker port <c> <dockerPort>/tcp`; not yet run against a real container (13d proves it).
