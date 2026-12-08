@@ -87,7 +87,17 @@ function fakeDialect(s: FakeServer): Dialect {
   };
 }
 
-const ENV_KEYS = ["WTS_T_FROM", "WTS_T_ADMIN", "DOCKER_HOST"];
+const ENV_KEYS = ["WTS_T_FROM", "WTS_T_ADMIN", "DOCKER_HOST", "DOCKER_CONTEXT"];
+/**
+ * A docker CLI that resolves the endpoint the way `docker context inspect` does (verified on docker
+ * 29.0.1 in the 13d B5 fix): DOCKER_HOST first, then DOCKER_CONTEXT, then the current context.
+ */
+const REMOTE_CONTEXT = "tcp://10.0.0.5:2376";
+const fakeDockerCli: typeof dockerSources.cli = (args, env) => {
+  if (args[0] === "context") return `${env.DOCKER_HOST ?? (env.DOCKER_CONTEXT === "remote" ? REMOTE_CONTEXT : "npipe:////./pipe/docker_engine")}\n`;
+  if (args[2] === "inspect") return "PATH\nPGDATA\n";
+  throw new Error(`unexpected docker call: ${args.join(" ")}`);
+};
 let saved: Record<string, string | undefined> = {};
 let server: FakeServer;
 const realPostgres = DIALECTS.postgres;
@@ -96,6 +106,8 @@ beforeEach(() => {
   process.env.WTS_T_FROM = FROM;
   process.env.WTS_T_ADMIN = ADMIN;
   delete process.env.DOCKER_HOST;
+  delete process.env.DOCKER_CONTEXT;
+  dockerSources.cli = fakeDockerCli;
   envSources.userEnv = () => undefined;
   dockerSources.hostPorts = async () => [5432];
   server = new FakeServer();
@@ -444,12 +456,32 @@ test("G5: a remote host is refused at create and at drop; allowHosts lets a name
   assert.equal((await run(() => ensureResources(w.ctx(w.a)))).error, undefined);
 });
 
-test("G5: docker mode refuses a DOCKER_HOST that is not local and a container that does not publish the from port", async () => {
+test("G5: docker mode refuses a Docker endpoint that is not local (DOCKER_HOST, DOCKER_CONTEXT) and a container that does not publish the from port", async () => {
   const { a, store, ctx } = setup({ ...DB, docker: "dev-pg" });
+  const notLocal = "resources.db: refusing to create app_feat_login: the Docker endpoint is not local (tcp://..., from DOCKER_HOST, DOCKER_CONTEXT or the current docker context); wts uses only npipe:// or unix://";
   process.env.DOCKER_HOST = "tcp://10.0.0.5:2375";
   const r = await run(() => ensureResources(ctx(a)));
-  assert.equal(r.error?.message, "resources.db: refusing to create app_feat_login: DOCKER_HOST is not a local Docker endpoint (tcp://...); wts uses only npipe:// or unix://");
+  assert.equal(r.error?.message, notLocal);
   assert.deepEqual(server.calls, []);
+
+  // Review B5: DOCKER_CONTEXT picks the endpoint too; on b7fd6d0 only DOCKER_HOST was checked.
+  delete process.env.DOCKER_HOST;
+  process.env.DOCKER_CONTEXT = "remote";
+  const c = await run(() => ensureResources(ctx(a)));
+  assert.equal(c.error?.message, notLocal);
+  assert.deepEqual(server.calls, []);
+  delete process.env.DOCKER_CONTEXT;
+
+  // docker cannot tell (an unknown context): refused, nothing runs.
+  const realCli = dockerSources.cli;
+  dockerSources.cli = (args, env) => {
+    if (args[0] === "context") throw Object.assign(new Error("exit 1"), { stderr: 'context "nope": context not found\n' });
+    return realCli(args, env);
+  };
+  const u = await run(() => ensureResources(ctx(a)));
+  assert.equal(u.error?.message, 'resources.db: refusing to create app_feat_login: cannot tell which Docker endpoint docker uses (context "nope": context not found); wts uses only a local Docker endpoint');
+  assert.deepEqual(server.calls, []);
+  dockerSources.cli = realCli;
 
   process.env.DOCKER_HOST = "npipe:////./pipe/docker_engine";
   dockerSources.hostPorts = async () => [5433];

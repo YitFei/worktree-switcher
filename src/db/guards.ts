@@ -4,7 +4,8 @@
 import path from "node:path";
 import { samePath } from "../owner.js";
 import { isDatabaseName } from "./conn-string.js";
-import { dockerSources, type ConnInfo, type Dialect } from "./dialect.js";
+import type { ConnInfo, Dialect } from "./dialect.js";
+import { dockerEndpoint, dockerSources, isLocalDockerEndpoint } from "./docker.js";
 
 /** `{worktree}` in a database name: the folder name, lower case, anything outside a-z 0-9 _ becomes _. */
 export function foldWorktree(worktree: string): string {
@@ -77,9 +78,15 @@ export interface ServerRefusalInput {
 export async function serverRefusal(i: ServerRefusalInput, d: Dialect, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
   if (!hostAllowed(i.host, d, i.allowHosts)) return `host ${i.host} is not local; wts creates and drops databases only on localhost, 127.0.0.1, ::1 or a host in ${i.where}.allowHosts`; // guard:G5.1
   if (i.docker === undefined) return null;
-  const dockerHost = env.DOCKER_HOST ?? "";
-  if (dockerHost !== "" && !/^(npipe|unix):\/\//i.test(dockerHost)) return `DOCKER_HOST is not a local Docker endpoint (${dockerHost.split("://")[0]}://...); wts uses only npipe:// or unix://`; // guard:G5.2
-  const published = await dockerSources.hostPorts(i.docker, i.dockerPort);
+  // The endpoint as docker resolves it from DOCKER_HOST, DOCKER_CONTEXT and the current context (review B5).
+  let endpoint: string;
+  try {
+    endpoint = dockerEndpoint(env);
+  } catch (e) {
+    return `${(e as Error).message}; wts uses only a local Docker endpoint`; // guard:G5.2
+  }
+  if (!isLocalDockerEndpoint(endpoint)) return `the Docker endpoint is not local (${endpoint.split("://")[0]}://..., from DOCKER_HOST, DOCKER_CONTEXT or the current docker context); wts uses only npipe:// or unix://`; // guard:G5.2
+  const published = await dockerSources.hostPorts(i.docker, i.dockerPort, endpoint);
   if (!published.includes(i.port)) return `container ${i.docker} does not publish port ${i.port} of ${i.where}.from (its ${i.dockerPort}/tcp is published on ${published.join(", ") || "no port"})`; // guard:G5.3
   return null;
 }

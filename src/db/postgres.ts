@@ -41,7 +41,7 @@ export const sql = {
   create: (db: string) => `CREATE DATABASE ${ident(db)};`,
   comment: (db: string, marker: string) => `COMMENT ON DATABASE ${ident(db)} IS ${literal(marker)};`,
   /** Database comments are stored globally, so the marker is read from the maintenance connection (6c). */
-  readComment: (db: string) => `SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '') || '|' || (pg_catalog.shobj_description(oid, 'pg_database') IS NULL)::text FROM pg_catalog.pg_database WHERE datname = ${literal(db)};`,
+  readComment: (db: string) => `SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '') || '|' || (pg_catalog.shobj_description(oid, 'pg_database') IS NULL)::pg_catalog.text FROM pg_catalog.pg_database WHERE datname = ${literal(db)};`,
   drop: (db: string, force: boolean) => `DROP DATABASE ${ident(db)}${force ? " WITH (FORCE)" : ""};`,
   /**
    * G1 probe (6a): one row, `super|member|createrole|owner|server_version_num` for the source. The
@@ -50,9 +50,9 @@ export const sql = {
    * CREATEROLE role can make itself a member of any non-superuser role.
    */
   probe: (source: string) =>
-    "SELECT r.rolsuper::text || '|' || pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')::text || '|' || r.rolcreaterole::text || '|' || pg_catalog.pg_get_userbyid(d.datdba) || '|' || current_setting('server_version_num') " +
+    "SELECT r.rolsuper::pg_catalog.text || '|' || pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')::pg_catalog.text || '|' || r.rolcreaterole::pg_catalog.text || '|' || pg_catalog.pg_get_userbyid(d.datdba) || '|' || pg_catalog.current_setting('server_version_num') " +
     `FROM pg_catalog.pg_database d, pg_catalog.pg_roles r WHERE d.datname = ${literal(source)} AND r.rolname = current_user;`,
-  serverVersion: () => "SELECT current_setting('server_version_num');",
+  serverVersion: () => "SELECT pg_catalog.current_setting('server_version_num');",
 };
 
 /** Why the probe's answer means the role can drop or alter `source`, or null when it cannot. */
@@ -73,14 +73,20 @@ function endpoint(conn: Conn): { host: string; port: number } {
 /**
  * The environment of every pg tool (review B3). The client encoding is pinned to UTF8: libpq sends
  * it at connect, which overrides PGOPTIONS and an ALTER ROLE ... SET client_encoding (verified on 16
- * in the 13d review). PGOPTIONS is set empty (in docker mode too, through -e), and in host mode
- * every inherited PG* variable is dropped (dropEnv), so no service file, option or setting from
- * the caller's environment reaches the session. The password only in PGPASSWORD.
+ * in the 13d review). PGOPTIONS pins search_path to pg_catalog (review B4): a startup option beats
+ * ALTER DATABASE/ROLE ... SET search_path, so a database owner cannot shadow pg_catalog functions,
+ * types or operators with objects in their own schema while wts runs as a stronger role; every
+ * function and type in the statements is also written pg_catalog.x. Every other PG* variable is
+ * removed: inherited ones on the host (dropEnv), the container's own with `env -u` (review M13),
+ * so no service file, option or setting from either environment reaches the session. The password
+ * only in PGPASSWORD.
  */
 export function pgEnv(conn: Conn): Record<string, string> {
-  return { PGCLIENTENCODING: "UTF8", PGOPTIONS: "", ...(conn.info.password === undefined ? {} : { PGPASSWORD: conn.info.password }) };
+  return { PGCLIENTENCODING: "UTF8", PGOPTIONS: PG_OPTIONS, ...(conn.info.password === undefined ? {} : { PGPASSWORD: conn.info.password }) };
 }
 const PG_ENV = /^PG/i;
+/** The one session option every pg tool starts with (review B4). */
+export const PG_OPTIONS = "-c search_path=pg_catalog";
 
 /** psql reading one statement from stdin, connected to `database`; -X skips ~/.psqlrc. */
 export function psqlCall(conn: Conn, database: string, statement: string): ToolCall {
@@ -89,7 +95,7 @@ export function psqlCall(conn: Conn, database: string, statement: string): ToolC
     argv: ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", String(port), "-U", conn.info.user, "-d", database, "-f", "-"],
     env: pgEnv(conn),
     dropEnv: PG_ENV,
-    docker: conn.docker,
+    docker: conn.docker, dockerTarget: conn.dockerTarget,
     stdin: statement,
   };
 }
@@ -99,8 +105,8 @@ export function snapshotCalls(conn: Conn, source: string, database: string): { d
   const { host, port } = endpoint(conn);
   const who = ["-h", host, "-p", String(port), "-U", conn.info.user];
   return {
-    dump: { argv: ["pg_dump", "-Fc", "--no-owner", "--no-privileges", `--lock-wait-timeout=${LOCK_WAIT_MS}`, ...who, "-d", source], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker },
-    restore: { argv: ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", ...who, "-d", database], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker },
+    dump: { argv: ["pg_dump", "-Fc", "--no-owner", "--no-privileges", `--lock-wait-timeout=${LOCK_WAIT_MS}`, ...who, "-d", source], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker, dockerTarget: conn.dockerTarget },
+    restore: { argv: ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", ...who, "-d", database], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker, dockerTarget: conn.dockerTarget },
   };
 }
 
@@ -143,7 +149,7 @@ export const postgres: Dialect = {
     for (const tool of ["psql", "pg_dump", "pg_restore"]) {
       let out: string;
       try {
-        out = await tools.run({ argv: [tool, "--version"], docker: conn.docker }, STATEMENT_TIMEOUT_SEC);
+        out = await tools.run({ argv: [tool, "--version"], docker: conn.docker, dockerTarget: conn.dockerTarget }, STATEMENT_TIMEOUT_SEC);
       } catch (e) {
         throw new WtsError(`${tool} not found ${where} (${(e as Error).message}). ${conn.docker === undefined ? "Install the PostgreSQL client tools, or set docker in wts.json" : `Is container ${conn.docker} running?`}`);
       }

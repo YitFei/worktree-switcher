@@ -10,6 +10,7 @@ import { WtsError } from "../errors.js";
 import type { DropOptions, DropOutcome, ResourceDriver } from "../resource-driver.js";
 import type { ResourceRecord } from "../resources.js";
 import { DIALECTS, type Conn, type ConnInfo, type Dialect } from "./dialect.js";
+import { dockerTarget } from "./docker.js";
 import { envName, resolveEnvRef } from "./env-ref.js";
 import { formatMarker, hardRefusal, markerRefusal, renderDbName, serverRefusal } from "./guards.js";
 import { redact } from "./redact.js";
@@ -38,6 +39,7 @@ export const databaseDriver: ResourceDriver = {
     if (refusal) throw fail(`${where}: refusing to create ${database}: ${refusal}`);
     const storeId = ctx.store.id();
     const conn: Conn = { url: adminUrl, info: admin, docker: res.docker, dockerPort: res.dockerPort };
+    if (res.docker) conn.dockerTarget = await step(secrets, async () => dockerTarget(res.docker!)); // the endpoint G5 checked, re-checked
     await step(secrets, () => d.checkTools(conn));
     if (res.guard === "server") {
       const why = await step(secrets, () => d.canDropSource(conn, from.database));
@@ -150,6 +152,7 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
 
   const conn: Conn = { url: adminUrl, info: admin, docker: db.docker, dockerPort };
   try {
+    if (db.docker) conn.dockerTarget = dockerTarget(db.docker);
     if (!(await d.exists(conn, db.database))) {
       console.error(`${db.database} of ${worktree} is already gone; forgetting its record`);
       return null;

@@ -15,6 +15,8 @@ const conn = (over: Partial<Conn> = {}): Conn => ({
   ...over,
 });
 
+const TARGET = { container: "dev-pg", endpoint: "npipe:////./pipe/docker_engine", unset: [] };
+
 let real: ToolRunner;
 let calls: { call: ToolCall; timeoutSec: number }[];
 let answers: (string | Error)[];
@@ -95,12 +97,12 @@ test("withDatabase ({db.url}): only the database changes, in the string's own fo
 test("tool argv: host mode connects to the server, docker mode to 127.0.0.1:dockerPort inside it; the password only in PGPASSWORD", () => {
   const h = psqlCall(conn(), "app", "SELECT 1;");
   assert.deepEqual(h.argv, ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-p", "5432", "-U", "wts_app", "-d", "app", "-f", "-"]);
-  assert.deepEqual(h.env, { PGCLIENTENCODING: "UTF8", PGOPTIONS: "", PGPASSWORD: PW });
+  assert.deepEqual(h.env, { PGCLIENTENCODING: "UTF8", PGOPTIONS: "-c search_path=pg_catalog", PGPASSWORD: PW });
   assert.equal(h.stdin, "SELECT 1;");
   assert.deepEqual(commandLine(h), h.argv);
 
-  const d = psqlCall(conn({ docker: "dev-pg", dockerPort: 5432, info: { ...conn().info, port: 15432 } }), "app", "SELECT 1;");
-  assert.deepEqual(commandLine(d).slice(0, 11), ["docker", "exec", "-i", "-e", "PGCLIENTENCODING", "-e", "PGOPTIONS", "-e", "PGPASSWORD", "dev-pg", "psql"]);
+  const d = psqlCall(conn({ docker: "dev-pg", dockerPort: 5432, dockerTarget: TARGET, info: { ...conn().info, port: 15432 } }), "app", "SELECT 1;");
+  assert.deepEqual(commandLine(d).slice(0, 13), ["docker", "-H", "npipe:////./pipe/docker_engine", "exec", "-i", "-e", "PGCLIENTENCODING", "-e", "PGOPTIONS", "-e", "PGPASSWORD", "dev-pg", "psql"]);
   assert.deepEqual(d.argv.slice(7, 11), ["-h", "127.0.0.1", "-p", "5432"]);
 
   const { dump, restore } = snapshotCalls(conn(), "app", "app_feat");
@@ -139,7 +141,7 @@ test("checkTools: missing tool names the fix; pg_dump older than the server is r
   answers = [new Error("psql is not installed or not on PATH")];
   await assert.rejects(postgres.checkTools(conn()), /psql not found on PATH \(psql is not installed or not on PATH\)\. Install the PostgreSQL client tools, or set docker in wts.json/);
   answers = [new Error("docker exec failed")];
-  await assert.rejects(postgres.checkTools(conn({ docker: "dev-pg" })), /psql not found in container dev-pg .*Is container dev-pg running\?/);
+  await assert.rejects(postgres.checkTools(conn({ docker: "dev-pg", dockerTarget: TARGET })), /psql not found in container dev-pg .*Is container dev-pg running\?/);
   answers = ["psql (PostgreSQL) 16.4", "pg_dump (PostgreSQL) 16.4", "pg_restore (PostgreSQL) 16.4", "170002"];
   await assert.rejects(postgres.checkTools(conn()), { message: "pg_dump 16 cannot dump from server 17: install 17+ client tools or set docker" });
   answers = ["psql (PostgreSQL) 17.2", "pg_dump (PostgreSQL) 17.2", "pg_restore (PostgreSQL) 17.2", "160004"];

@@ -2,10 +2,10 @@
 // resource and a service's env entry to a candidate wts.json. `addDatabase` is pure: the caller
 // (proposeInit) reads the environment and lists the containers, and validates the result with
 // parseConfig, so every load-time error comes out exactly as it does at load time.
-import { execFileSync } from "node:child_process";
 import { DB_TYPES, DEFAULT_DOCKER_PORT, type DbType } from "../config.js";
 import { WtsError } from "../errors.js";
 import { parseConnString } from "./conn-string.js";
+import { cleanDockerEnv, dockerEndpoint, dockerSources, isLocalDockerEndpoint } from "./docker.js";
 
 /** The database flags as the CLI and MCP receive them (strings from the CLI, numbers from MCP). */
 export interface DbFields {
@@ -229,7 +229,10 @@ export function findContainer(type: DbType, source: { host: string; port: number
 /** Running containers on the local Docker; none when Docker is missing or not running. */
 export function listContainers(): Container[] {
   try {
-    const out = execFileSync("docker", ["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    // Only the local engine is offered (review B5): the same endpoint check as G5.2.
+    const endpoint = dockerEndpoint();
+    if (!isLocalDockerEndpoint(endpoint)) return [];
+    const out = dockerSources.cli(["-H", endpoint, "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"], cleanDockerEnv(process.env));
     return out
       .split(/\r?\n/)
       .filter(Boolean)

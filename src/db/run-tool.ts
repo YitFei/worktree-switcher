@@ -5,14 +5,17 @@
 import { spawn } from "node:child_process";
 import { mergeEnv } from "../env.js";
 import { killTree } from "../platform/win.js";
+import { DOCKER_ENDPOINT_ENV, type DockerTarget } from "./docker.js";
 
 export interface ToolCall {
   /** The tool and its arguments; argv[0] runs on the host, or inside `docker` when set. */
   argv: string[];
   /** Extra environment for the tool (e.g. PGPASSWORD). Never put on argv. */
   env?: Record<string, string>;
-  /** Run inside this container with `docker exec -i`. */
+  /** Run inside this container with `docker exec -i` (the name, for messages). */
   docker?: string;
+  /** Docker mode: the checked local endpoint (-H) and the container's PG* names to clear. Required with `docker`. */
+  dockerTarget?: DockerTarget;
   /** Inherited variables whose names match are dropped before `env` is added (e.g. PG*). */
   dropEnv?: RegExp;
   /** Text written to the tool's stdin (SQL for psql). */
@@ -26,17 +29,29 @@ export interface ToolRunner {
   pipe(from: ToolCall, to: ToolCall, timeoutSec: number, log: (line: string) => void): Promise<void>;
 }
 
-/** The argv that actually starts: the tool itself, or `docker exec -i -e NAME ... <container> tool ...`. */
+/**
+ * The argv that actually starts: the tool itself, or
+ * `docker -H <endpoint> exec -i -e NAME ... <container> [env -u PGX ...] tool ...`. The endpoint is
+ * the one G5 checked (never docker's own choice, review B5); `env -u` clears the container's own
+ * variables that the tool would otherwise read (review M13), except the ones passed with -e.
+ */
 export function commandLine(call: ToolCall): string[] {
   if (call.docker === undefined) return call.argv;
-  const env = Object.keys(call.env ?? {}).flatMap((k) => ["-e", k]);
-  return ["docker", "exec", "-i", ...env, call.docker, ...call.argv];
+  const t = call.dockerTarget;
+  if (!t || t.container !== call.docker) throw new Error(`no checked Docker endpoint for container ${call.docker}`);
+  const passed = Object.keys(call.env ?? {});
+  const env = passed.flatMap((k) => ["-e", k]);
+  const unset = t.unset.filter((n) => !passed.some((p) => p.toUpperCase() === n.toUpperCase()));
+  return ["docker", "-H", t.endpoint, "exec", "-i", ...env, t.container, ...(unset.length ? ["env", ...unset.flatMap((n) => ["-u", n])] : []), ...call.argv];
 }
 
-/** The environment a tool (or the docker client, which passes `env` on by name) starts with. */
+/**
+ * The environment a tool (or the docker client, which passes `env` on by name) starts with.
+ * `dropEnv` names are removed first; for docker, so are the variables that pick an endpoint (-H is on argv).
+ */
 export function toolEnv(call: ToolCall, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const kept = call.dropEnv ? Object.fromEntries(Object.entries(base).filter(([k]) => !call.dropEnv!.test(k))) : base;
-  return mergeEnv(kept, call.env ?? {});
+  const drop = (k: string) => (call.dropEnv?.test(k) ?? false) || (call.docker !== undefined && DOCKER_ENDPOINT_ENV.test(k));
+  return mergeEnv(Object.fromEntries(Object.entries(base).filter(([k]) => !drop(k))), call.env ?? {});
 }
 
 function start(call: ToolCall) {
