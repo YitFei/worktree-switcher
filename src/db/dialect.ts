@@ -1,8 +1,9 @@
 // What one database type knows (tools, SQL, marker, probe, connection-string format). The
 // database driver (driver.ts) owns the order of the steps and every guard, once for all types; a
-// dialect only does what it is asked. Dialects register in DIALECTS (postgres: slice 13d).
-import { execFileSync } from "node:child_process";
+// dialect only does what it is asked. Dialects register in DIALECTS (postgres: 13d; mysql 13g, mssql 13h).
 import type { DbType } from "../config.js";
+import type { DockerTarget } from "./docker.js";
+import { postgres } from "./postgres.js";
 
 /** A parsed connection string. `password` is kept in memory only, for redact(). */
 export interface ConnInfo {
@@ -18,8 +19,11 @@ export interface Conn {
   /** The full connection string (a secret). */
   url: string;
   info: ConnInfo;
+  /** The container, for messages; docker mode when set. */
   docker?: string;
   dockerPort: number;
+  /** Docker mode: the checked local endpoint and the container's PG* names to clear (set by the driver after G5). */
+  dockerTarget?: DockerTarget;
 }
 
 export interface Dialect {
@@ -49,22 +53,7 @@ export interface Dialect {
 }
 
 /** The dialect of each type. A type without one loads from wts.json but cannot be created yet. */
-export const DIALECTS: Partial<Record<DbType, Dialect>> = {};
+export const DIALECTS: Partial<Record<DbType, Dialect>> = { postgres };
 
-/** The host ports a container publishes for its `containerPort` (docker port). Replaced by tests. */
-export type DockerPorts = (container: string, containerPort: number) => Promise<number[]>;
-
-export const dockerSources: { hostPorts: DockerPorts } = {
-  hostPorts: async (container, containerPort) => {
-    let out: string;
-    try {
-      out = execFileSync("docker", ["port", container, `${containerPort}/tcp`], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", windowsHide: true });
-    } catch {
-      return [];
-    }
-    return out
-      .split(/\r?\n/)
-      .map((l) => Number(/:(\d+)\s*$/.exec(l)?.[1]))
-      .filter((p) => Number.isInteger(p) && p > 0);
-  },
-};
+// The docker helpers live in docker.ts; re-exported here for the callers and tests that import them from the dialect.
+export { dockerSources } from "./docker.js";

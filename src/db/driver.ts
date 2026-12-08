@@ -10,6 +10,7 @@ import { WtsError } from "../errors.js";
 import type { DropOptions, DropOutcome, ResourceDriver } from "../resource-driver.js";
 import type { ResourceRecord } from "../resources.js";
 import { DIALECTS, type Conn, type ConnInfo, type Dialect } from "./dialect.js";
+import { DockerMismatch, dockerTarget } from "./docker.js";
 import { envName, resolveEnvRef } from "./env-ref.js";
 import { formatMarker, hardRefusal, markerRefusal, renderDbName, serverRefusal } from "./guards.js";
 import { redact } from "./redact.js";
@@ -38,11 +39,14 @@ export const databaseDriver: ResourceDriver = {
     if (refusal) throw fail(`${where}: refusing to create ${database}: ${refusal}`);
     const storeId = ctx.store.id();
     const conn: Conn = { url: adminUrl, info: admin, docker: res.docker, dockerPort: res.dockerPort };
+    if (res.docker) conn.dockerTarget = await step(secrets, async () => dockerTarget(res.docker!)); // the endpoint G5 checked, re-checked; its engine and container IDs go into the record
     await step(secrets, () => d.checkTools(conn));
-    if (res.guard === "server") {
-      const why = await step(secrets, () => d.canDropSource(conn, from.database));
-      if (why !== null) throw fail(`${where}: role ${admin.user} can drop the source database ${from.database} (${why}). wts needs a role that cannot: run \`wts db setup\`, or set "guard": "wts" to accept wts-only checks`); // guard:G1
-    }
+    // G1 at create runs under every guard setting (review B6, owner's decision 2026-12-08): the
+    // restore runs the source's own code (CHECK functions, defaults, index expressions) as the
+    // admin role, so a create and its restore run only as the restricted role `wts db setup`
+    // makes. The source is trusted development data; its code runs with that role's rights only.
+    const why = await step(secrets, () => d.canDropSource(conn, from.database));
+    if (why !== null) throw fail(`${where}: role ${admin.user} can drop or alter the source database ${from.database} (${why}). wts creates and restores copies only as a role that cannot, because the source's own functions run as that role while copying: run \`wts db setup\``); // guard:G1
     if (await step(secrets, () => d.exists(conn, database))) throw fail(`${where}: database ${database} already exists and wts did not create it; wts never takes over a database it finds by name`); // guard:G2
 
     // 2b. Write-ahead: recorded before the server is touched, so a crash leaves a record for prune.
@@ -50,7 +54,7 @@ export const databaseDriver: ResourceDriver = {
       kind: "database",
       phase: "creating",
       values: {},
-      db: { type: d.type, host: from.host, port: from.port, ...(res.docker ? { docker: res.docker, dockerPort: res.dockerPort } : {}), database, source: from.database, fromEnv: envName(res.from), adminEnv: envName(res.admin) },
+      db: { type: d.type, host: from.host, port: from.port, ...(conn.dockerTarget ? { docker: res.docker, dockerPort: res.dockerPort, dockerEngineId: conn.dockerTarget.engineId, dockerContainerId: conn.dockerTarget.containerId } : {}), database, source: from.database, fromEnv: envName(res.from), adminEnv: envName(res.admin) },
       createdAt: new Date().toISOString(),
     };
     record(rec);
@@ -150,11 +154,21 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
 
   const conn: Conn = { url: adminUrl, info: admin, docker: db.docker, dockerPort };
   try {
+    // Bound to the daemon, not the address: the engine and container must be the recorded ones
+    // before any docker exec (review B5/B8). A record without them is refused too.
+    if (db.docker) conn.dockerTarget = dockerTarget(db.docker, process.env, { engineId: db.dockerEngineId, containerId: db.dockerContainerId });
     if (!(await d.exists(conn, db.database))) {
       console.error(`${db.database} of ${worktree} is already gone; forgetting its record`);
       return null;
     }
     if (opts.refusedBefore) return refuse(`refused before (${rec.dropError ?? "no reason recorded"}); wts never turns a refusal into a drop`); // guard:REFUSED
+    // G1 at drop (13b review M7): the role that drops must still be one that cannot drop the
+    // source. Not a refusal of this copy (its marker is not in question): the drop waits, and
+    // `wts prune --yes` retries it once the admin role is fixed.
+    if (cfg?.guard === "server") {
+      const why = await d.canDropSource(conn, db.source);
+      if (why !== null) return { failed: `role ${admin.user} can drop the source database ${db.source} (${why}); wts drops only as a role that cannot. Run \`wts db setup\`, or set "guard": "wts"`, what: db.database }; // guard:G1.drop
+    }
     const marker = await d.readMarker(conn, db.database);
     const bad = markerRefusal(marker, { wts: ctx.store.id(), worktree, database: db.database, source: db.source });
     if (bad) return refuse(bad);
@@ -163,6 +177,7 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
     await d.dropDatabase(conn, db.database, { force: opts.force });
     return null;
   } catch (e) {
+    if (e instanceof DockerMismatch) return refuse(e.message);
     return { failed: redact((e as Error).message, secrets), what: db.database };
   }
 }

@@ -1,0 +1,212 @@
+// The postgres dialect (design 4a, 6a, 6c, 9): psql, pg_dump and pg_restore, on the host or inside
+// the container (docker mode). The driver owns the steps and the guards; this file only builds the
+// statements and the tool calls. Every statement goes to psql on stdin (never argv, never a
+// shell); the password only through PGPASSWORD in the tool's environment.
+import { WtsError } from "../errors.js";
+import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
+import type { Conn, ConnInfo, Dialect } from "./dialect.js";
+import { tools, type ToolCall } from "./run-tool.js";
+
+/** Seconds for one psql statement (catalog reads, CREATE, COMMENT, DROP). */
+const STATEMENT_TIMEOUT_SEC = 60;
+/** pg_dump waits this long for its ACCESS SHARE locks, so it fails fast behind a running migration (9). */
+const LOCK_WAIT_MS = 30_000;
+
+/**
+ * A quoted database name. Only the characters a database name may have in wts (isDatabaseName) are
+ * accepted, so there is nothing to escape; a quoted identifier never treats \ specially anyway.
+ */
+export function ident(name: string): string {
+  if (!isDatabaseName(name)) throw new Error(`not a database name wts accepts (a-z, 0-9, _ $ . -): ${JSON.stringify(name)}`);
+  return `"${name}"`;
+}
+
+/**
+ * A quoted string literal whose meaning depends on no session setting.
+ * - standard_conforming_strings (13d review M11): an E'...' string always processes backslash
+ *   escapes, so both \ and ' are doubled.
+ * - client_encoding (review B3): in GBK, BIG5 or SJIS a byte 0x5C can be the second byte of a
+ *   character, which would eat a doubled \. Only printable ASCII is accepted, and ASCII bytes mean
+ *   the same in every client encoding; callers make outside text ASCII first (the marker escapes
+ *   non-ASCII as JSON \uXXXX). Tools also run with PGCLIENTENCODING=UTF8 (pgEnv).
+ */
+export function literal(text: string): string {
+  if (/[^\x20-\x7e]/.test(text)) throw new Error("only printable ASCII can be sent to postgres in a value (no control or non-ASCII characters)");
+  return `E'${text.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+}
+
+/** The statements of the dialect, one function each, so they can be tested without a server. */
+export const sql = {
+  exists: (db: string) => `SELECT 1 FROM pg_catalog.pg_database WHERE datname = ${literal(db)};`,
+  create: (db: string) => `CREATE DATABASE ${ident(db)};`,
+  comment: (db: string, marker: string) => `COMMENT ON DATABASE ${ident(db)} IS ${literal(marker)};`,
+  /** Database comments are stored globally, so the marker is read from the maintenance connection (6c). */
+  readComment: (db: string) => `SELECT coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '') || '|' || (pg_catalog.shobj_description(oid, 'pg_database') IS NULL)::pg_catalog.text FROM pg_catalog.pg_database WHERE datname = ${literal(db)};`,
+  drop: (db: string, force: boolean) => `DROP DATABASE ${ident(db)}${force ? " WITH (FORCE)" : ""};`,
+  /**
+   * G1 probe (6a): one row, `session_user|current_user|super|member|createrole|owner|server_version_num`
+   * for the source; the two user names show a role the session switched to (review B7). The
+   * role can drop or alter the source when it is a superuser or a member of the owner's role
+   * (membership grants the owner's rights, inferred; 13f proves it in CI); before postgres 16 a
+   * CREATEROLE role can make itself a member of any non-superuser role.
+   */
+  probe: (source: string) =>
+    "SELECT session_user || '|' || current_user || '|' || r.rolsuper::pg_catalog.text || '|' || pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')::pg_catalog.text || '|' || r.rolcreaterole::pg_catalog.text || '|' || pg_catalog.pg_get_userbyid(d.datdba) || '|' || pg_catalog.current_setting('server_version_num') " +
+    `FROM pg_catalog.pg_database d, pg_catalog.pg_roles r WHERE d.datname = ${literal(source)} AND r.rolname = current_user;`,
+  serverVersion: () => "SELECT pg_catalog.current_setting('server_version_num');",
+};
+
+/**
+ * Why the probe's answer means the role can drop or alter `source`, or null when it cannot. Null
+ * only for an answer that says so in full: a row of another shape, a value that is not true/false,
+ * or a session that runs as another role than `user` is a reason too, never a pass (review B7).
+ */
+export function probeVerdict(row: string, user: string, source: string): string | null {
+  const text = row.trim();
+  if (text === "") throw new Error(`source database ${source} not found on the server (or the probe could not read it)`);
+  const parts = text.split("|");
+  const [session, current, sup, member, createrole, owner, version] = parts;
+  const bool = (v: string | undefined) => v === "true" || v === "false";
+  if (parts.length !== 7 || !bool(sup) || !bool(member) || !bool(createrole) || !/^\d+$/.test(version ?? "")) return `the G1 probe gave an answer wts cannot read (${text.slice(0, 80)})`;
+  if (session !== user || current !== user) return `the session runs as ${current} (logged in as ${session}), not as ${user}: a database or role setting changed the role`;
+  if (sup === "true") return `${user} is a superuser`;
+  if (member === "true") return owner === user ? `${user} owns ${source}` : `${user} is a member of ${owner}, which owns ${source}`;
+  if (createrole === "true" && Number(version) < 160000) return `${user} has CREATEROLE, and before postgres 16 that lets it join ${owner}, which owns ${source}`;
+  return null;
+}
+
+/** Host and port the tools use: the server itself, or 127.0.0.1 inside the container (9b). */
+function endpoint(conn: Conn): { host: string; port: number } {
+  return conn.docker === undefined ? { host: conn.info.host, port: conn.info.port } : { host: "127.0.0.1", port: conn.dockerPort };
+}
+
+/**
+ * The environment of every pg tool (review B3). The client encoding is pinned to UTF8: libpq sends
+ * it at connect, which overrides PGOPTIONS and an ALTER ROLE ... SET client_encoding (verified on 16
+ * in the 13d review). PGOPTIONS (PG_OPTIONS) pins search_path to pg_catalog (review B4) and role to
+ * none (review B7): a startup option beats ALTER DATABASE/ROLE ... SET, so a database owner can
+ * neither shadow pg_catalog functions, types or operators with objects in their own schema while
+ * wts runs as a stronger role, nor make the session act as a role of their choosing; every
+ * function and type in the statements is also written pg_catalog.x. Every other PG* variable is
+ * removed: inherited ones on the host (dropEnv), the container's own with `env -u` (review M13),
+ * so no service file, option or setting from either environment reaches the session. The password
+ * only in PGPASSWORD.
+ */
+export function pgEnv(conn: Conn): Record<string, string> {
+  return { PGCLIENTENCODING: "UTF8", PGOPTIONS: PG_OPTIONS, ...(conn.info.password === undefined ? {} : { PGPASSWORD: conn.info.password }) };
+}
+const PG_ENV = /^PG/i;
+/**
+ * The session options every pg tool starts with: settings a database or role owner can store with
+ * ALTER DATABASE/ROLE ... SET that change how names resolve (search_path, review B4) or who runs
+ * (role, review B7). A startup option beats those stored settings.
+ */
+export const PG_OPTIONS = "-c search_path=pg_catalog -c role=none";
+
+/** psql reading one statement from stdin, connected to `database`; -X skips ~/.psqlrc. */
+export function psqlCall(conn: Conn, database: string, statement: string): ToolCall {
+  const { host, port } = endpoint(conn);
+  return {
+    argv: ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", String(port), "-U", conn.info.user, "-d", database, "-f", "-"],
+    env: pgEnv(conn),
+    dropEnv: PG_ENV,
+    docker: conn.docker, dockerTarget: conn.dockerTarget,
+    stdin: statement,
+  };
+}
+
+/** pg_dump of `source` into pg_restore of `database` (4a, 9): owner and grants dropped, one transaction. */
+export function snapshotCalls(conn: Conn, source: string, database: string): { dump: ToolCall; restore: ToolCall } {
+  const { host, port } = endpoint(conn);
+  const who = ["-h", host, "-p", String(port), "-U", conn.info.user];
+  return {
+    dump: { argv: ["pg_dump", "-Fc", "--no-owner", "--no-privileges", `--lock-wait-timeout=${LOCK_WAIT_MS}`, ...who, "-d", source], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker, dockerTarget: conn.dockerTarget },
+    restore: { argv: ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", ...who, "-d", database], env: pgEnv(conn), dropEnv: PG_ENV, docker: conn.docker, dockerTarget: conn.dockerTarget },
+  };
+}
+
+/**
+ * The database psql connects to for statements about `target`: the admin string's own database
+ * (it can connect there), or `postgres` when that is the target (a database cannot drop itself).
+ */
+function maintenanceDb(conn: Conn, target?: string): string {
+  return target !== undefined && conn.info.database === target ? "postgres" : conn.info.database;
+}
+
+async function query(conn: Conn, statement: string, target?: string): Promise<string> {
+  return (await tools.run(psqlCall(conn, maintenanceDb(conn, target), statement), STATEMENT_TIMEOUT_SEC)).trim();
+}
+
+/** The major version in `pg_dump (PostgreSQL) 16.4` or `psql (PostgreSQL) 17beta1`. */
+export function clientMajor(versionLine: string): number | undefined {
+  const m = /\(PostgreSQL\)\s+(\d+)/.exec(versionLine);
+  return m ? Number(m[1]) : undefined;
+}
+
+export const postgres: Dialect = {
+  type: "postgres",
+  maxNameLength: 63,
+  systemDatabases: ["postgres", "template0", "template1"],
+  localHosts: [],
+
+  parse(url): ConnInfo {
+    const p = parseConnString("postgres", url);
+    if (!p) throw new Error("accepted: postgresql://user:password@host:port/database, or Host=...;Port=...;Database=...;Username=...;Password=...");
+    if (p.user === "") throw new Error("it names no user");
+    return { host: p.host, port: p.port, database: p.database, user: p.user, ...(p.password !== undefined ? { password: p.password } : {}) };
+  },
+
+  withDatabase: (url, database) => replaceDatabase(url, database),
+
+  async checkTools(conn) {
+    const where = conn.docker === undefined ? "on PATH" : `in container ${conn.docker}`;
+    const majors: Record<string, number> = {};
+    for (const tool of ["psql", "pg_dump", "pg_restore"]) {
+      let out: string;
+      try {
+        out = await tools.run({ argv: [tool, "--version"], docker: conn.docker, dockerTarget: conn.dockerTarget }, STATEMENT_TIMEOUT_SEC);
+      } catch (e) {
+        throw new WtsError(`${tool} not found ${where} (${(e as Error).message}). ${conn.docker === undefined ? "Install the PostgreSQL client tools, or set docker in wts.json" : `Is container ${conn.docker} running?`}`);
+      }
+      const major = clientMajor(out);
+      if (major === undefined) throw new WtsError(`${tool} ${where} printed an unknown version: ${out.trim().slice(0, 80)}`);
+      majors[tool] = major;
+    }
+    const server = Math.floor(Number(await query(conn, sql.serverVersion())) / 10000);
+    // pg_dump "cannot dump from PostgreSQL servers newer than its own major version" (9).
+    if (majors.pg_dump < server) throw new WtsError(`pg_dump ${majors.pg_dump} cannot dump from server ${server}: install ${server}+ client tools or set docker`);
+  },
+
+  async canDropSource(conn, source) {
+    return probeVerdict(await query(conn, sql.probe(source)), conn.info.user, source);
+  },
+
+  async exists(conn, database) {
+    return (await query(conn, sql.exists(database), database)) === "1";
+  },
+
+  async createDatabase(conn, database) {
+    await query(conn, sql.create(database), database);
+  },
+
+  async writeMarker(conn, database, marker) {
+    await query(conn, sql.comment(database, marker), database);
+  },
+
+  async readMarker(conn, database) {
+    const out = await query(conn, sql.readComment(database), database);
+    if (out === "") return null; // no such database
+    const bar = out.lastIndexOf("|");
+    return out.slice(bar + 1) === "true" ? null : out.slice(0, bar);
+  },
+
+  async snapshot(conn, source, database, timeoutSec, log) {
+    const { dump, restore } = snapshotCalls(conn, source, database);
+    log(`pg_dump ${source} | pg_restore ${database}${conn.docker ? ` (in container ${conn.docker})` : ""}`);
+    await tools.pipe(dump, restore, timeoutSec, log);
+  },
+
+  async dropDatabase(conn, database, opts) {
+    await query(conn, sql.drop(database, opts.force), database);
+  },
+};

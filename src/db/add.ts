@@ -2,9 +2,10 @@
 // resource and a service's env entry to a candidate wts.json. `addDatabase` is pure: the caller
 // (proposeInit) reads the environment and lists the containers, and validates the result with
 // parseConfig, so every load-time error comes out exactly as it does at load time.
-import { execFileSync } from "node:child_process";
 import { DB_TYPES, DEFAULT_DOCKER_PORT, type DbType } from "../config.js";
 import { WtsError } from "../errors.js";
+import { parseConnString } from "./conn-string.js";
+import { cleanDockerEnv, dockerEndpoint, dockerSources, isLocalDockerEndpoint } from "./docker.js";
 
 /** The database flags as the CLI and MCP receive them (strings from the CLI, numbers from MCP). */
 export interface DbFields {
@@ -190,11 +191,6 @@ export function fold(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9_]/g, "_");
 }
 
-/** A host name or IP address: nothing a password could hide in (no spaces, @, /, :, ;, = ...). */
-const HOST = /^(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|\[?[0-9A-Fa-f:.]+\]?|\.|\(local\))$/;
-/** A database name as the proposal may use it (folded into `name`). */
-const DATABASE = /^[A-Za-z0-9_$.-]+$/;
-
 export interface Source {
   host: string;
   port: number;
@@ -203,88 +199,12 @@ export interface Source {
 
 /**
  * Server, port and database of a connection string, for the proposal only (a name and a container).
- * The value holds a password, so only these three fields are taken, and only when the parse is
- * unambiguous and each field passes a strict pattern; otherwise undefined, and the caller shows no
- * part of the value. Accepted forms are design section 9's: a URI, or Key=Value pairs separated
- * by ; (values may be quoted with " or ', doubled inside). libpq's space-separated form is not one.
+ * The one parser (conn-string.ts) takes a field only from an unambiguous parse; otherwise
+ * undefined, and the caller shows no part of the value. libpq's space-separated form is not read.
  */
 export function sourceOf(type: DbType, conn: string): Source | undefined {
-  const defPort = DEFAULT_DOCKER_PORT[type];
-  const text = conn.trim();
-  const checked = (host: string, port: number, database: string): Source | undefined =>
-    HOST.test(host) && Number.isInteger(port) && port >= 1 && port <= 65535 && DATABASE.test(database) ? { host: host.replace(/^\[|\]$/g, ""), port, database } : undefined;
-
-  const scheme = /^([a-z][a-z0-9+.-]*:\/\/)/i.exec(text)?.[1];
-  if (scheme) {
-    // A password with an unencoded / ? # or @ moves where the host seems to start. The host is
-    // only trusted when parsing the whole string and parsing only what follows its last @ (which no
-    // password can reach) agree on host, port and path.
-    const at = text.lastIndexOf("@");
-    try {
-      const whole = new URL(text);
-      const tail = at < 0 ? whole : new URL(scheme + text.slice(at + 1));
-      if (whole.host !== tail.host || whole.pathname !== tail.pathname || whole.hash !== "") return undefined;
-      if (at >= 0 && whole.username === "" && whole.password === "") return undefined;
-      return checked(tail.hostname, tail.port ? Number(tail.port) : defPort, decodeURIComponent(tail.pathname.replace(/^\//, "")));
-    } catch {
-      return undefined;
-    }
-  }
-
-  const kv = keyValues(text);
-  if (!kv) return undefined;
-  const one = (...keys: string[]): string | undefined | null => {
-    const hits = keys.filter((k) => kv.has(k));
-    return hits.length > 1 ? null : hits.length === 1 ? kv.get(hits[0]) : undefined;
-  };
-  const server = one("host", "server", "data source", "address", "addr", "network address");
-  const database = one("database", "initial catalog");
-  const portText = one("port");
-  if (!server || !database || portText === null) return undefined;
-  // mssql: "host,port" or "host\instance"; a "tcp:" prefix is allowed.
-  const m = /^(?:tcp:)?([^,\\]+)(?:\\[A-Za-z0-9_$-]+)?(?:,(\d+))?$/i.exec(server);
-  if (!m) return undefined;
-  const port = m[2] ?? portText;
-  if (port !== undefined && !/^\d+$/.test(port)) return undefined;
-  return checked(m[1].trim(), port === undefined ? defPort : Number(port), database);
-}
-
-/** Key=Value;... with quoted values; null when it is not that form or a key appears twice. */
-function keyValues(text: string): Map<string, string> | null {
-  const kv = new Map<string, string>();
-  let i = 0;
-  while (i < text.length) {
-    const eq = text.indexOf("=", i);
-    if (eq < 0) return text.slice(i).trim() === "" ? kv : null;
-    const key = text.slice(i, eq).trim().toLowerCase();
-    if (key === "" || key.includes(";")) return null;
-    let j = eq + 1;
-    while (text[j] === " ") j++;
-    let value = "";
-    const q = text[j];
-    if (q === '"' || q === "'") {
-      for (j++; ; j++) {
-        if (j >= text.length) return null; // unclosed quote
-        if (text[j] === q && text[j + 1] === q) {
-          value += q;
-          j++;
-        } else if (text[j] === q) {
-          j++;
-          break;
-        } else value += text[j];
-      }
-      while (text[j] === " ") j++;
-      if (j < text.length && text[j] !== ";") return null;
-    } else {
-      const end = text.indexOf(";", j);
-      value = (end < 0 ? text.slice(j) : text.slice(j, end)).trim();
-      j = end < 0 ? text.length : end;
-    }
-    if (kv.has(key)) return null;
-    kv.set(key, value);
-    i = j + 1;
-  }
-  return kv;
+  const p = parseConnString(type, conn);
+  return p && { host: p.host, port: p.port, database: p.database };
 }
 
 const IMAGE: Record<DbType, RegExp> = { postgres: /postgres|postgis|timescale/i, mssql: /mssql|sql-server|sqlserver|azure-sql-edge/i, mysql: /mysql|mariadb/i };
@@ -309,7 +229,10 @@ export function findContainer(type: DbType, source: { host: string; port: number
 /** Running containers on the local Docker; none when Docker is missing or not running. */
 export function listContainers(): Container[] {
   try {
-    const out = execFileSync("docker", ["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    // Only the local engine is offered (review B5): the same endpoint check as G5.2.
+    const endpoint = dockerEndpoint();
+    if (!isLocalDockerEndpoint(endpoint)) return [];
+    const out = dockerSources.cli(["-H", endpoint, "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"], cleanDockerEnv(process.env));
     return out
       .split(/\r?\n/)
       .filter(Boolean)

@@ -40,6 +40,9 @@ export interface DatabaseRecord {
   port: number;
   docker?: string;
   dockerPort?: number;
+  /** Docker mode: the engine (`docker info` ID) and container (full ID) the copy was made in; every later use must find the same (review B5/B8). */
+  dockerEngineId?: string;
+  dockerContainerId?: string;
   /** The copy. */
   database: string;
   /** The database it was copied from. */

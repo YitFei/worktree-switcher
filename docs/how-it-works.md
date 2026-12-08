@@ -13,7 +13,9 @@ src/
   resources.ts      per-worktree resources: resources.json, the NAME=value contract of `create`, prune targets
   resource-driver.ts  the one interface every resource kind implements (create, drop, values, describe, subject, target)
   db/               database resources: driver (the skeleton: steps, write-ahead, rollback), guards (G2-G6,
-                    marker), dialect (the per-type interface, DIALECTS), env-ref (env:NAME), redact
+                    marker), dialect (the per-type interface, DIALECTS), postgres (the postgres dialect),
+                    conn-string (the one connection-string parser), run-tool (database tools without a
+                    shell, host or docker exec), env-ref (env:NAME), redact
   context.ts        loadContext: current worktree, the repo's worktrees, the Store; remembers the repo
   git.ts            git rev-parse / worktree list
   state.ts          Store (<git-common-dir>/wts/): state.json, lock.json, logs, id; checkLock
@@ -167,8 +169,12 @@ dropping (no `kind` = `command`, so older `resources.json` files keep working). 
 accepts typed resources (`"type": "postgres" | "mssql" | "mysql"`, validated at load time). The
 database driver (`db/driver.ts`) is one skeleton for every type: the steps in order, every guard
 (`db/guards.ts`), the write-ahead record and the rollback. Each type plugs in a `Dialect`
-(`db/dialect.ts`); none is registered yet, so a typed resource's first create stops with "postgres
-databases are not supported by this version of wts yet". Connection strings come only from
+(`db/dialect.ts`). postgres is registered (`db/postgres.ts`: psql, pg_dump and pg_restore on the
+host, or inside the container in docker mode, run without a shell by `db/run-tool.ts`, the password
+only in `PGPASSWORD`); mysql and mssql are not yet, so their first create stops with "mysql
+databases are not supported by this version of wts yet". Every connection string is read by one
+parser (`db/conn-string.ts`), also used by `wts init --db`. With `guard: "server"` the G1 probe (the
+admin role cannot drop or alter the source) runs before a create and again before every drop. Connection strings come only from
 `env:NAME` (`db/env-ref.ts`: the process environment, then the saved user environment on Windows),
 are never stored, and every message about a database passes through `redact()` (`db/redact.ts`).
 The driver records through the flow's create-time hook (`record`), so the flow stays the only
