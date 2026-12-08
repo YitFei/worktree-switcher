@@ -62,7 +62,9 @@ Build in the order of the slices (README section 13), each about 200 lines with 
   - G5.3's message lists a port twice when docker publishes it on IPv4 and IPv6 ("published on 5432, 5432"). Cosmetic.
   - `tools.pipe` timeout kills the local `docker exec`; the pg_dump inside the container may run on until it notices the closed pipe (inferred).
   - Host mode and the client/server version check ran only against stubbed tools (no host client tools on this machine).
-  - The G1 probe flags CREATEROLE only before postgres 16 (inferred: postgres 16 changed CREATEROLE so it no longer grants membership in any role; recalled, not checked against the docs or a 15 server here).
+  - The G1 probe flags CREATEROLE only before postgres 16 (inferred: postgres 16 changed CREATEROLE so it no longer grants membership in any role; recalled, not checked against the docs or a 15 server here). The 13d review checked the 16 case of a CREATEROLE role that created the owner role: the probe catches it.
+  - Review M12: under `guard: "server"`, when the recorded source no longer exists, the G1 probe at drop throws ("source database ... not found"), the drop is `failed`, and every `wts prune --yes` retry fails the same way, so copies of a removed source cannot be dropped by wts. Fail-safe (nothing is dropped wrongly). A possible fix: a missing source cannot be dropped, so the drop may go on to the marker check.
+  - `PGPASSWORD` delivery in docker mode is not proven: the container trusts connections from 127.0.0.1, so the server never asked for a password in the real run. The argv (`docker exec -e PGPASSWORD`) is unit-tested; 13e/13f cover a password-checked run.
 - 13c known limits from the review (not fixed): M1 `wts init` without `--mode` outside a git repo now says "not inside a git worktree" (exit 1) instead of the mode refusal; M2 container detection tested on fake `docker ps` output only (13d: `listContainers` + `findContainer` on this machine's real `docker ps` found `insighthub-postgres-1` for localhost:5432 and `bnp_mysql` for localhost:7500 with inner port 3306; read-only, output in PR #9); M3 `wts db add postgres --db mysql` ignores `--db` instead of refusing it.
 - Key=value with an unquoted `;` followed by `Database=` inside a password (and no real `Database` key) is read the way the format defines it (as a database), so that fragment could become the proposed name. ADO.NET reads it the same way; quoting the value avoids it.
 
@@ -86,6 +88,7 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 13d (reversible; details in PR #9 "Decisions made"):
 - G1 at drop (M7) gives `failed`, not `refused`: the copy's ownership is not in question, only the role; once the admin role is fixed, `wts prune --yes` drops it. A refused record would need a person forever.
 - One connection-string parser for every type (`conn-string.ts`), used by 13c's `sourceOf` and the dialect, so there is no second parser.
+- Review M11 (fixed, treated as blocking by Eren): `literal()` writes `E'...'` with `\` and `'` doubled, which means the same whatever `standard_conforming_strings` is, and refuses control characters; `ident()` accepts only database-name characters (`a-z 0-9 _ $ . -`); G4 rule 0 (`guard:G4.0`) refuses a record whose database or source is not such a name, before any server call. mysql (13g) has the same backslash rule and must reuse the name check.
 - Statements go to psql on stdin, never `-c`, so no SQL quoting passes through Windows argv rules.
 - The maintenance database for statements is the admin string's own database, or `postgres` when that is the target.
 - `pg_dump --lock-wait-timeout` is 30 s (the design says "fail fast"; no value was given).

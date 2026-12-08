@@ -46,6 +46,8 @@ test("quoting (13d review M11): literals are E'...' with \\ and ' doubled; contr
   assert.equal(literal(String.raw`it's C:\wt`), String.raw`E'it''s C:\\wt'`);
   // The reviewer's input: the backslash can no longer end the string early, whatever standard_conforming_strings is.
   assert.equal(literal(String.raw`x\'; SELECT 'INJECTED'; --`), String.raw`E'x\\''; SELECT ''INJECTED''; --'`);
+  // Without quotes in the payload: d27e290 sent 'x\''; SELECT 4242 ..., which ran the SELECT with the setting off (PR #9 proof).
+  assert.equal(literal(String.raw`x\'; SELECT 4242 AS injected; --`), String.raw`E'x\\''; SELECT 4242 AS injected; --'`);
   for (const bad of ["a\0b", "a\nb", "a\rb", "a\x1bb", "a\x7fb"]) assert.throws(() => literal(bad), /control character/, JSON.stringify(bad));
 });
 
