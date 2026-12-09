@@ -64,7 +64,11 @@ export const SESSION = "SET NOCOUNT ON; SET XACT_ABORT ON; SET ANSI_NULLS ON; SE
  * setting; values are compared in wts, not in SQL.
  */
 export const COLLATE = " COLLATE Latin1_General_100_BIN2";
-/** A result row: `wts|<values joined by |>|.`, so output lines that are not rows (and padding) are never read as values. */
+/**
+ * A result row: `wts|<values joined by |>|.`, so output lines that are not rows (and padding) are
+ * never read as values. sqlcmd shows at most 8000 characters of a value (-y 8000; -y 0 cannot be
+ * used with -h -1): a longer row loses its `|.` and is not read at all.
+ */
 const row = (...values: string[]) => `SELECT N'wts|' + ${values.map((v) => `(${v})${COLLATE}`).join(" + N'|' + ")} + N'|.'`;
 const n = (expr: string) => `CAST(${expr} AS nvarchar(20))`;
 const list = (expr: string, from: string) => `COALESCE((SELECT STRING_AGG(CAST(${expr} AS nvarchar(max))${COLLATE}, N',') ${from}), N'')`;
@@ -173,7 +177,7 @@ export function probeVerdict(out: string, user: string, source: string): string 
 export function sqlcmdCall(conn: Conn, sqlcmd: string, database: string, statement: string): ToolCall {
   if (conn.docker === undefined) throw hostMode();
   return {
-    argv: [sqlcmd, "-S", `tcp:127.0.0.1,${conn.dockerPort}`, "-U", conn.info.user, "-d", database, "-C", "-b", "-x", "-r1", "-h", "-1", "-y", "0", "-l", "30", "-i", "/dev/stdin"],
+    argv: [sqlcmd, "-S", `tcp:127.0.0.1,${conn.dockerPort}`, "-U", conn.info.user, "-d", database, "-C", "-b", "-x", "-r1", "-h", "-1", "-y", "8000", "-l", "30", "-i", "/dev/stdin"],
     env: conn.info.password === undefined ? {} : { SQLCMDPASSWORD: conn.info.password },
     dropEnv: MSSQL_ENV,
     docker: conn.docker,

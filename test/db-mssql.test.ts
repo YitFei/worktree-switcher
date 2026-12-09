@@ -81,7 +81,7 @@ test("no line of a statement starts with a value: a payload can never become GO 
 
 test("sqlcmd: statements on stdin after the session settings; -x (no $(var) substitution), -b, the container's 127.0.0.1, an explicit user and database", () => {
   const call = sqlcmdCall(conn(), "/opt/mssql-tools18/bin/sqlcmd", "master", sql.exists("app_wt"));
-  assert.deepEqual(call.argv, ["/opt/mssql-tools18/bin/sqlcmd", "-S", "tcp:127.0.0.1,1433", "-U", "wts_app", "-d", "master", "-C", "-b", "-x", "-r1", "-h", "-1", "-y", "0", "-l", "30", "-i", "/dev/stdin"]);
+  assert.deepEqual(call.argv, ["/opt/mssql-tools18/bin/sqlcmd", "-S", "tcp:127.0.0.1,1433", "-U", "wts_app", "-d", "master", "-C", "-b", "-x", "-r1", "-h", "-1", "-y", "8000", "-l", "30", "-i", "/dev/stdin"]);
   assert.ok(call.stdin!.startsWith(`${SESSION}\n`));
   assert.ok(call.stdin!.includes(sql.exists("app_wt")));
 });
