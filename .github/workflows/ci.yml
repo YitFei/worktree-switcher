@@ -20,8 +20,10 @@ jobs:
       - run: npm pack --dry-run
 
   # Database snapshots against real servers (docs/01.db-snapshots/README.md 13j, slice 13f): Linux,
-  # because service containers need an Ubuntu runner. Every password below is a throwaway value for
-  # a throwaway container in this job; nothing prints them (the scripts read them by name).
+  # because service containers need an Ubuntu runner. Every password is a throwaway value for a
+  # throwaway container in this job; the scripts read them by name and never print them. GitHub itself
+  # logs the service's `docker create -e POSTGRES_PASSWORD=...`, so that value is only a bootstrap:
+  # the first step replaces it with a random, masked superuser password before anything else runs.
   db:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -29,17 +31,29 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_PASSWORD: ci-only-superuser
+          POSTGRES_PASSWORD: ci-only-bootstrap # printed by GitHub; dead after the first step
           # Password checks on every connection, inside the container too (no trust line).
           POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      WTS_CI_SUPERUSER: postgresql://postgres:ci-only-superuser@localhost:5432/postgres
       DEV_DB_URL: postgresql://app:ci-only-app@localhost:5432/app
       WTS_DB_URL: postgresql://wts_app:ci-only-wts-app@localhost:5432/app
     steps:
+      # WTS_CI_SUPERUSER is set here (through GITHUB_ENV), not in the job env: its password is made now,
+      # masked, sent to the server on stdin, and the printed bootstrap password stops working.
+      - name: replace the bootstrap superuser password with a random masked one
+        run: |
+          set -euo pipefail
+          pw=$(openssl rand -hex 24)
+          echo "::add-mask::$pw"
+          printf "ALTER ROLE postgres PASSWORD '%s';" "$pw" |PGPASSWORD=ci-only-bootstrap psql -X -q -v ON_ERROR_STOP=1 -h localhost -U postgres -d postgres
+          if PGPASSWORD=ci-only-bootstrap psql -X -w -h localhost -U postgres -d postgres -c "SELECT 1" >/dev/null 2>&1; then
+            echo "the bootstrap password still works" >&2; exit 1
+          fi
+          echo "ok: the bootstrap password is refused"
+          echo "WTS_CI_SUPERUSER=postgresql://postgres:$pw@localhost:5432/postgres" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
