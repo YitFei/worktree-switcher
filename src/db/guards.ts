@@ -102,6 +102,14 @@ export interface Marker {
 
 const MARKER_PREFIX = "wts-owner:v1:";
 
+/**
+ * The marker `wts db setup` writes on a role or user it creates (decision 7n; postgres: the role's
+ * comment, mysql: the user's COMMENT attribute); only one carrying exactly this is ever updated.
+ */
+export function roleMarker(role: string): string {
+  return `wts-role:v1:${JSON.stringify({ role, by: "wts db setup" })}`;
+}
+
 export function formatMarker(m: Required<Marker>): string {
   // Plain ASCII (review B3): non-ASCII characters of the worktree path become JSON \uXXXX escapes,
   // so the marker means the same in every client encoding; JSON.parse in markerRefusal reads them back.

@@ -253,7 +253,7 @@ function ask(question: string, hidden: boolean): Promise<string> {
 }
 
 function request(p: SetupPlan): SetupRequest {
-  return { role: p.role, password: p.password, source: p.from.database, fromUser: p.from.user, fromEnv: envName(p.res.from) };
+  return { role: p.role, password: p.password, source: p.from.database, fromUser: p.from.user, fromEnv: envName(p.res.from), nameTemplate: p.res.name };
 }
 
 function parse(d: Dialect, url: string, what: string, secrets: string[]): ConnInfo {
