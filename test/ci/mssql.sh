@@ -221,7 +221,7 @@ expect_fail "adopt ci_trg (owned by wts_app, with a database DDL trigger)" "refu
 expect_fail "adopt a name that is not plain" "refused: not a plain database name" adopt "app]; DROP DATABASE [app]; --"
 expect_fail "adopt an empty name" "refused: not a plain database name" adopt ""
 for q in "DROP DATABASE [ci_other];" "ALTER DATABASE [ci_other] SET READ_ONLY;" "ALTER AUTHORIZATION ON DATABASE::[ci_other] TO [wts_app];" \
-  "ALTER PROCEDURE [dbo].[wts_adopt_v1] @db nvarchar(256) AS SELECT 1;" "ADD SIGNATURE TO [dbo].[wts_adopt_v1] BY CERTIFICATE [wts_adopt_v1];" \
+  "EXEC (N'ALTER PROCEDURE [dbo].[wts_adopt_v1] @db nvarchar(256) AS SELECT 1');" "ADD SIGNATURE TO [dbo].[wts_adopt_v1] BY CERTIFICATE [wts_adopt_v1];" \
   "ALTER CERTIFICATE [wts_adopt_v1] WITH PRIVATE KEY (DECRYPTION BY PASSWORD = N'x');" "EXECUTE AS LOGIN = N'wts_adopt_v1_signer';" "GRANT EXECUTE ON [dbo].[wts_adopt_v1] TO [guest];"; do
   expect_fail "as wts_app: $q" "permission|not able to access|does not exist|Cannot|cannot|not have" ms sql WTS_MS_DB_URL master <<<"$q"
 done
