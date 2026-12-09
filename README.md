@@ -425,16 +425,16 @@ mode by itself and says so (`--docker none` forces host mode). The file it write
 |---|---|---|
 | `type` | `postgres`, `mysql` or `mssql` | no `type` = a command resource (above) |
 | `from` | `env:NAME` of the source connection string | required |
-| `name` | name of the copy; must contain `{worktree}` (lower-cased, anything outside `a-z 0-9 _` becomes `_`); too long a name is an error, never cut | `<source>_{worktree}` |
-| `admin` | `env:NAME` of the restricted role's connection string, created by `wts db setup`; the copy's `{db.url}` carries it | `env:WTS_<RESOURCE>_URL` (`WTS_DB_URL` for `db`) |
+| `name` | name of the copy; must contain `{worktree}` (lower-cased, anything outside `a-z 0-9 _` becomes `_`); too long a name is an error, never cut | required in a hand-written wts.json; the proposal from `wts init --db` fills in `<source>_{worktree}` |
+| `admin` | `env:NAME` of the restricted role's connection string, created by `wts db setup`; the copy's `{db.url}` carries it | the proposal writes `env:WTS_<RESOURCE>_URL` (`WTS_DB_URL` for `db`); a hand-written entry without `admin` uses `from`, and create then refuses it until `wts db setup` made a restricted role |
 | `docker` | container name: the tools run inside it, nothing is installed on your machine | none (host mode) |
 | `dockerPort` | the server's port inside the container | 5432 / 3306 / 1433 |
 | `allowHosts` | extra local server names (for example a compose service) | `[]` |
 | `guard` | `server` or `wts`; see [Hardening](#hardening) | `server` |
 | `timeoutSec` | one snapshot | 900 |
 
-Env templates may use `{db.name}`, `{db.host}`, `{db.port}`, `{db.user}` and `{db.url}` (SQL Server
-also `{db.server}`). `{db.url}` is the admin string in its own format with only the database
+Env templates may use `{db.name}`, `{db.host}`, `{db.port}`, `{db.user}` and `{db.url}` (the same five
+for every type). `{db.url}` is the admin string in its own format with only the database
 replaced; it is computed when used and never stored. More flags: `--resource KEY` (default `db`),
 `--name`, `--admin`, `--docker-port`, `--allow-host`, `--guard`, `--timeout`, `--overwrite`
 (replaces only that resource and env entry); `wts --help` lists them.
@@ -486,7 +486,8 @@ throwaway server and a throwaway source `app`, never a database you care about.
    `docker run -d --name wts-try -e POSTGRES_PASSWORD=<pw> -p 5432:5432 postgres:16`, or
    `docker run -d --name wts-try -e MYSQL_ROOT_PASSWORD=<pw> -p 3306:3306 mysql:8.4`, or
    `docker run -d --name wts-try -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=<pw> -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest`.
-   PostgreSQL must be 14 or newer; for SQL Server wts uses docker mode only.
+   PostgreSQL must be 14 or newer, MySQL 8.0.21 or newer, SQL Server 2019 or newer, and for SQL
+   Server wts uses docker mode only.
 2. **Make the source**, as the server's superuser (`psql`, `mysql` or `sqlcmd` inside the container),
    a user `app` that owns a database `app` with a table and a few rows. PostgreSQL:
    `CREATE ROLE app LOGIN PASSWORD '<app-pw>'; CREATE DATABASE app OWNER app;`. MySQL:
@@ -499,7 +500,7 @@ throwaway server and a throwaway source `app`, never a database you care about.
    `root` or `sa`). Passwords made of letters and digits are safe everywhere; a MySQL password must be printable
    ASCII without `'`, `"` and `\`.
 4. **Propose.** `wts db add postgres --mode run --from env:DEV_DB_URL --service api --env DATABASE_URL`
-   (or `mysql`, `mssql`). You will see the detected services, a `found container ... docker mode`
+   (or `mysql`, `mssql`; use the service name that the detection prints, `api` here). You will see the detected services, a `found container ... docker mode`
    note, the wts.json it would write and `(not written; add --write)`. Run it again with `--write`:
    you will see `wrote ...wts.json` and `next, once per machine: wts db setup`.
 5. **Read the plan.** `wts db setup --print-sql` prints the statements for your engine and creates
@@ -713,14 +714,17 @@ dev servers or ports for local worktrees. wts fills that gap:
 - The proxy never takes a port that another program already serves; it waits until the port is
   free. It only accepts connections from this machine.
 - Locks (`wts lock`) stop other worktrees and agents from switching away from what you are testing.
-- Docker and other shared infrastructure are never touched.
+- Docker is never started, stopped or changed, and other shared infrastructure is never touched.
+  The one use: with a database resource that sets `docker` (docker mode), wts runs the database's
+  own tools (`pg_dump`, `mysqldump`, `sqlcmd`, ...) with `docker exec` inside that named container,
+  and reads `docker ps`, `docker port` and `docker inspect` to find and check it.
 - State lives in two places:
   - `<git-common-dir>/wts/`, shared by all worktrees of a repo: state, lock, assigned ports, logs.
   - `~/.wts/`: button preferences and position, remembered projects.
 
 ## Limitations
 
-- Windows only for now.
+- Windows only for now (the database copies also run in CI on Linux; saving the admin variable is Windows-only).
 - Auto mode depends on Orca's internal state database.
 - Proxy mode needs every backend to accept a port other than its fixed one.
 - The hook matches command text, so commands hidden inside quotes (`bash -c "…"`) are not caught.
