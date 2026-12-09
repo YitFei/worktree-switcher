@@ -260,8 +260,23 @@ test("7p: a login that cannot run both procedures is refused before anything is 
   await assert.rejects(mssql.snapshot(conn(), "app", "app_wt", 900, () => {}), /needs the marker/);
 });
 
+test("7p: a clone that fails after BACKUP names its backup file before the error; wts removes it and rethrows", async () => {
+  const bak = "/var/opt/mssql/data/wts-clone-app_wt-0f8fad5b-d9cb-469f-a165-70867728950e.bak";
+  for (const [text, removed] of [[`Processed 440 pages / wts|${bak}|0|. / Msg 3156, Level 16 / RESTORE DATABASE is terminating abnormally.`, true], ["Msg 50000 / wts|/etc/passwd|0|. / x", false], ["Msg 50000, Level 16 / wts_clone_v1: refused", false]] as const) {
+    calls = [];
+    tools.run = async (call) => {
+      calls.push(call);
+      if (call.argv[0] === "test" || call.argv[0] === "rm") return "";
+      if (call.stdin?.includes("HAS_PERMS_BY_NAME")) return "wts|1|1|.\n";
+      throw new Error(`sqlcmd failed (exit code 1): ${text}`);
+    };
+    await assert.rejects(mssql.snapshot(conn(), "app", "app_wt", 900, () => {}, "m"), /exit code 1/);
+    assert.deepEqual(calls.filter((c) => c.argv[0] === "rm").map((c) => c.argv.join(" ")), removed ? [`rm -f -- ${bak}`] : [], text);
+  }
+});
+
 test("7p: the clone procedure's text is pinned; it takes no path, refuses odd names, other sources, taken copies, and never makes the caller dbo", () => {
-  assert.equal(CLONE_HASH, "ABA067B817596121151FB772039B202DF7F503965AF778F06994895FAC41D55B");
+  assert.equal(CLONE_HASH, "4BB06B7DCC77D37D95EA9A3C8D0E19E57DC23BE1EA93B28B0BC61670739B4120");
   assert.ok(!/[^\x20-\x7e]/.test(CLONE_PROC), "one line of printable ASCII");
   assert.match(CLONE_PROC, /^CREATE PROCEDURE \[dbo\]\.\[wts_clone_v1\] @source nvarchar\(256\), @copy nvarchar\(256\), @marker nvarchar\(4000\) AS BEGIN /);
   for (const r of [
@@ -276,8 +291,10 @@ test("7p: the clone procedure's text is pinned; it takes no path, refuses odd na
     /kind NOT IN \(N'ROWS', N'LOG'\)/,
     /BACKUP DATABASE @source TO DISK = @bak WITH COPY_ONLY, INIT, FORMAT;/,
     /N' WITH ' \+ @moves \+ N', RECOVERY;'/,
-    /EXEC master\.sys\.xp_delete_file 0, @bak;/,
+    /END TRY BEGIN CATCH SELECT N'wts\|' \+ @bak \+ N'\|0\|\.'; THROW; END CATCH;/,
+    /SELECT N'wts\|' \+ @bak \+ N'\|1\|\.'; RETURN 0; END$/,
   ]) assert.match(CLONE_PROC, r);
+  assert.doesNotMatch(CLONE_PROC, /\bxp_/, "only the server's sysadmin may run xp_delete_file (verified in CI); wts removes the file");
   // The caller's rights in the copy: these roles and grants, never dbo, db_owner, ownership or BACKUP.
   // They run as the copy's dbo (a fixed role's members are changed only by db_owner), then REVERT.
   assert.match(CLONE_PROC, /WITH DEFAULT_SCHEMA = \[dbo\]; EXECUTE AS USER = N''dbo''; ALTER ROLE \[db_datareader\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; ALTER ROLE \[db_datawriter\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; ALTER ROLE \[db_ddladmin\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' \+ QUOTENAME\(@caller\) \+ N'; REVERT;'/);

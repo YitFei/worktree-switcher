@@ -213,11 +213,11 @@ SRC=$(ms sum MS_DEV_DB_URL | cut -d' ' -f2-)
 [ "$(cut -d' ' -f2- <<<"$SUMS")" = "$SRC" ] || fail "the copy differs from the source ($SRC)"
 ok "marker and clone record ok; copy rows: $SRC"
 
-step "the clone procedure called directly (no wts rm afterwards): does its own xp_delete_file remove the backup? Then the drop procedure"
+step "the clone and drop procedures called directly: the clone names its backup file (the caller removes it), the drop checks the marker"
 ms sql WTS_MS_DB_URL master <<<"EXEC [master].[dbo].[wts_clone_v1] @source = N'app', @copy = N'app_ci_direct', @marker = N'ci-m';" | tee "$TMP/direct.txt"
 DBAK=$(grep -Eo '/var/opt/mssql/data/wts-clone-app_ci_direct-[0-9a-f-]{36}\.bak' "$TMP/direct.txt" | head -1)
 [ -n "$DBAK" ] || fail "the clone procedure names its backup file"
-if docker exec "$C" test -e "$DBAK"; then echo "xp_delete_file under the signature: did NOT remove $DBAK (wts removes it with rm)"; docker exec "$C" rm -f -- "$DBAK"; else echo "xp_delete_file under the signature: removed $DBAK"; fi
+docker exec "$C" test -e "$DBAK" || fail "the named backup file exists until the caller removes it"; docker exec "$C" rm -f -- "$DBAK"
 expect_fail "drop app_ci_direct with another marker" "the marker of the database changed after it was checked; nothing was dropped" ms sql WTS_MS_DB_URL master <<<"EXEC [master].[dbo].[wts_drop_v1] @db = N'app_ci_direct', @marker = N'ci-x', @force = 0;"
 ms sql WTS_MS_DB_URL master <<<"EXEC [master].[dbo].[wts_drop_v1] @db = N'app_ci_direct', @marker = N'ci-m', @force = 0;"
 [ "$(asa master <<<"SELECT CAST(COUNT(*) AS varchar(5)) FROM sys.databases WHERE name = N'app_ci_direct';")" = "0" ] || fail "the drop procedure dropped the copy"
@@ -270,6 +270,7 @@ expect_fail "clone into a taken name (the offline ci_victim)" "refused: the copy
 expect_fail "clone into master" "refused: the copy name is taken" clone app master
 expect_fail "clone with a name that is not plain" "refused: not plain database names" clone app "x]; DROP DATABASE [app]; --"
 expect_fail "clone whose files collide with a detached database's (RESTORE never overwrites)" "already exists|cannot be overwritten|3156|1834|5170|in use|RESTORE DATABASE is terminating" clone app ci_orphan
+docker exec "$C" sh -c 'ls /var/opt/mssql/data/' | grep -Eq '^wts-clone-ci_orphan-[0-9a-f-]{36}\.bak$' || fail "a failed RESTORE leaves the named backup file for the caller to remove"; docker exec "$C" sh -c 'rm -f /var/opt/mssql/data/wts-clone-ci_orphan-*.bak'
 expect_fail "drop the source app" "refused: it is a source database" drop app ci-m
 expect_fail "drop master" "refused: not an online user database" drop master ci-m
 expect_fail "drop ci_other (restored by sa, a clone record of another login)" "refused: not a copy wts made for this login" drop ci_other ci-m

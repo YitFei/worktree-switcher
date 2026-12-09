@@ -281,18 +281,25 @@ export const mssql: Dialect = {
     const can = one(await query(conn, "master", sql.canClone()), "clone");
     if (can.join(",") !== "1,1") throw new WtsError(`mssql: login ${conn.info.user} cannot run master.dbo.${CLONE} and master.dbo.${DROP}, which copy and drop for it (README decision 7p); run wts db setup`);
     log(`EXEC master.dbo.${CLONE} @source = ${source}, @copy = ${database} (in container ${conn.docker}: BACKUP to the server's backup directory, RESTORE with the server's file names, a user for ${conn.info.user}, the marker)`);
-    const out = await query(conn, "master", sql.clone(source, database, marker), timeoutSec);
-    // The procedure tries to delete its backup file itself (xp_delete_file); this removes it when it could not (9a).
-    const bak = cloneBackupFile(out, database);
-    if (bak === null) {
-      log(`the clone procedure did not name its backup file in the expected form; nothing deleted (${out.trim().slice(0, 120)})`);
-      return;
-    }
+    // The procedure names its backup file, also when RESTORE failed (a row before the error); only the
+    // server's sysadmin could delete it from T-SQL (xp_delete_file, verified in CI), so wts removes it (9a).
+    const remove = async (bak: string | null, text: string) => {
+      if (bak === null) return log(`the clone procedure did not name its backup file in the expected form; nothing deleted (${text.trim().slice(0, 120)})`);
+      try {
+        await tools.run({ argv: ["rm", "-f", "--", bak], docker: conn.docker, dockerTarget: conn.dockerTarget }, STATEMENT_TIMEOUT_SEC);
+      } catch (e) {
+        log(`could not delete ${bak} in the container: ${(e as Error).message}`);
+      }
+    };
+    let out: string;
     try {
-      await tools.run({ argv: ["rm", "-f", "--", bak], docker: conn.docker, dockerTarget: conn.dockerTarget }, STATEMENT_TIMEOUT_SEC);
+      out = await query(conn, "master", sql.clone(source, database, marker), timeoutSec);
     } catch (e) {
-      log(`could not delete ${bak} in the container: ${(e as Error).message}`);
+      const m = /(?:^|\s)(wts\|\/[^|\s]*\|0\|\.)(?=\s|$)/.exec((e as Error).message);
+      if (m) await remove(cloneBackupFile(m[1], database), m[1]);
+      throw e;
     }
+    await remove(cloneBackupFile(out, database), out);
   },
 
   async dropDatabase(conn, database, opts) {
@@ -348,7 +355,7 @@ const RECORDED_SOURCE = `SELECT @rec = CAST(e.value AS nvarchar(256)) FROM sys.d
  * and grants run as the copy's dbo (EXECUTE AS USER, then REVERT): adding a member to a fixed role
  * needs db_owner, which CONTROL SERVER does not give (verified in CI: Msg 15151).
  * The copy keeps the source's owner (in sys.databases as well as dbo; RESTORE would name the caller), and
- * a caller that owns the source or is dbo there is refused before anything is copied. Last, it deletes its backup file (xp_delete_file) and
+ * a caller that owns the source or is dbo there is refused before anything is copied. Last, it returns the path of its backup file, also before rethrowing a failed BACKUP or RESTORE, and
  * returns the file's path, so wts can remove it when that did not work.
  */
 export const CLONE_PROC = [
@@ -375,12 +382,11 @@ export const CLONE_PROC = [
   "BEGIN TRY",
   "BACKUP DATABASE @source TO DISK = @bak WITH COPY_ONLY, INIT, FORMAT;",
   "SET @q = N'RESTORE DATABASE ' + QUOTENAME(@copy) + N' FROM DISK = N' + @t + REPLACE(@bak, @t, @t + @t) + @t + N' WITH ' + @moves + N', RECOVERY;'; EXEC (@q);",
-  "END TRY BEGIN CATCH BEGIN TRY EXEC master.sys.xp_delete_file 0, @bak; END TRY BEGIN CATCH END CATCH; THROW; END CATCH;",
+  "END TRY BEGIN CATCH SELECT N'wts|' + @bak + N'|0|.'; THROW; END CATCH;",
   "SET @q = N'ALTER AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO ' + QUOTENAME(@owner) + N';'; EXEC (@q);",
   `SET @clone = N'wts-clone:v1:' + CONVERT(nvarchar(200), @sid, 1) + N':' + @source;`,
   `SET @q = N'USE ' + QUOTENAME(@copy) + N'; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${MARKER_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${MARKER_NAME}''; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${CLONE_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${CLONE_NAME}''; EXEC sys.sp_addextendedproperty @name = N''${CLONE_NAME}'', @value = @c; EXEC sys.sp_addextendedproperty @name = N''${MARKER_NAME}'', @value = @m;'; EXEC sys.sp_executesql @q, N'@m nvarchar(4000), @c nvarchar(400)', @m = @marker, @c = @clone;`,
   "SET @q = N'USE ' + QUOTENAME(@copy) + N'; ' + CASE WHEN @u IS NULL THEN N'' ELSE N'DROP USER ' + QUOTENAME(@u) + N'; ' END + N'CREATE USER ' + QUOTENAME(@caller) + N' FOR LOGIN ' + QUOTENAME(@caller) + N' WITH DEFAULT_SCHEMA = [dbo]; EXECUTE AS USER = N''dbo''; ALTER ROLE [db_datareader] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_datawriter] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_ddladmin] ADD MEMBER ' + QUOTENAME(@caller) + N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' + QUOTENAME(@caller) + N'; REVERT;'; EXEC (@q);",
-  "BEGIN TRY EXEC master.sys.xp_delete_file 0, @bak; END TRY BEGIN CATCH END CATCH;",
   "SELECT N'wts|' + @bak + N'|1|.'; RETURN 0; END",
 ].join(" ");
 
