@@ -156,7 +156,7 @@ for db in $DBS; do
   [ "$got" = "$W1" ] || fail "marker of $db names another worktree: $got"
   [ "$(objects "$db")" = "$SRC_OBJECTS" ] || fail "$db lacks a view, trigger, routine or event: $(objects "$db")"
   asu <<<"SELECT CONCAT_WS(' ', 'definers in $db:', (SELECT GROUP_CONCAT(DISTINCT DEFINER) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '$db'), (SELECT GROUP_CONCAT(DISTINCT DEFINER) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = '$db'), (SELECT GROUP_CONCAT(DISTINCT DEFINER) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '$db'), (SELECT GROUP_CONCAT(DISTINCT DEFINER) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = '$db'));" | tee "$TMP/definers.txt"
-  ! grep -q "app@" "$TMP/definers.txt" || fail "$db has objects defined as app (the DEFINER was not removed)"
+  ! grep -Ewq "app@%" "$TMP/definers.txt" || fail "$db has objects defined as app (the DEFINER was not removed)"
 done
 ok "markers name the worktree byte for byte; views, triggers, routines and events copied, defined as wts_app"
 echo "the service gets {db.url} and {hostdb.url}; as wts_app each copy has the source's rows:"
@@ -192,8 +192,10 @@ expect_fail "as wts_app inside the container: DROP DATABASE app" "denied" \
   env MYSQL_PWD="$WTS_PW" docker exec -e MYSQL_PWD "$C" mysql --protocol=TCP -h 127.0.0.1 -u wts_app -e "DROP DATABASE app"
 
 step "what wts_app can still do on the source (known limit: TRIGGER and EVENT are needed to copy them)"
-my sql WTS_DB_URL <<<"CREATE TRIGGER app.wts_ci_trg BEFORE UPDATE ON app.items FOR EACH ROW SET NEW.name = NEW.name; DROP TRIGGER app.wts_ci_trg;" && ok "wts_app can create and drop a trigger in app" || echo "note: wts_app cannot create a trigger in app on this server"
-my sql WTS_DB_URL <<<"CREATE EVENT app.wts_ci_ev ON SCHEDULE AT '2030-01-01 00:00:00' DO SELECT 1; DROP EVENT app.wts_ci_ev;" && ok "wts_app can create and drop an event in app" || echo "note: wts_app cannot create an event in app on this server"
+my sql WTS_DB_URL <<<"CREATE TRIGGER app.wts_ci_trg BEFORE UPDATE ON app.items FOR EACH ROW SET NEW.name = NEW.name; DROP TRIGGER app.wts_ci_trg;" || fail "expected: wts_app can create and drop a trigger in app"
+ok "wts_app can create and drop a trigger in app (known limit, README Hardening)"
+my sql WTS_DB_URL <<<"CREATE EVENT app.wts_ci_ev ON SCHEDULE AT '2030-01-01 00:00:00' DO SELECT 1; DROP EVENT app.wts_ci_ev;" || fail "expected: wts_app can create and drop an event in app"
+ok "wts_app can create and drop an event in app (known limit, README Hardening)"
 
 step "7m: a superuser admin is refused at create, nothing recorded or created"
 git -C "$FIX" worktree add -q -b w2 "$TMP/w2"
