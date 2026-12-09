@@ -279,12 +279,18 @@ export function grantsVerdict(grants: GrantRow[], roles: string[], grantee: stri
   const mine = grants.filter((g) => g.grantee === grantee);
   if (roles.some((r) => r.startsWith("*@") || userOf(r) === user)) return `${user} has a role granted (wts cannot vouch for a role's rights)`;
   const global = mine.filter((g) => g.level === "global" && !GLOBAL_PRIVILEGES.includes(g.privilege));
-  if (global.length) return `${user} has global privileges (${[...new Set(global.map((g) => g.privilege))].join(", ")}), which reach every database`;
+  if (global.length) return `${user} has global privileges (${few(global.map((g) => g.privilege))}), which reach every database`;
   const onSource = mine.filter((g) => (g.level === "schema" ? grantMatches(g.on, source) : g.level !== "global" && g.on.toLowerCase() === source.toLowerCase()));
   const allowed = (g: GrantRow) => (g.level === "schema" ? (SOURCE_PRIVILEGES as readonly string[]) : g.level === "table" ? SOURCE_TABLE_PRIVILEGES : ["SELECT"]).includes(g.privilege);
   const extra = onSource.filter((g) => !allowed(g) || g.grantable);
-  if (extra.length) return `${user} has ${[...new Set(extra.map((g) => `${g.privilege}${g.grantable ? " WITH GRANT OPTION" : ""}`))].join(", ")} on ${source} (${[...new Set(extra.map((g) => `${g.level} ${g.on}`))].join(", ")})`;
+  if (extra.length) return `${user} has ${few(extra.map((g) => `${g.privilege}${g.grantable ? " WITH GRANT OPTION" : ""}`))} on ${source} (${few(extra.map((g) => `${g.level} ${g.on}`))})`;
   return null;
+}
+
+/** A list for a message: distinct, the first six, then how many more. */
+function few(items: string[]): string {
+  const u = [...new Set(items)];
+  return u.length > 6 ? `${u.slice(0, 6).join(", ")} and ${u.length - 6} more` : u.join(", ");
 }
 
 /** The G1 verdict for the probe's session (6a): null only for a full answer, as `user` itself, with only the read set on the source. */

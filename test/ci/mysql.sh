@@ -136,6 +136,8 @@ wts db setup --superuser-env WTS_CI_SUPERUSER --no-save-env | tee "$TMP/setup1.t
 grep -q "created user wts_app@'%'" "$TMP/setup1.txt" || fail "first run creates wts_app"
 [ "$(grep -c "check as wts_app: cannot drop or alter app: ok" "$TMP/setup1.txt")" = "2" ] || fail "G1 check for both resources"
 asu <<<"SHOW GRANTS FOR 'wts_app'@'%'; SELECT ATTRIBUTE FROM information_schema.USER_ATTRIBUTES WHERE USER = 'wts_app';"
+echo "the copies' wildcard grant on this server (granted again, a no-op), with any warning the server gives about it:"
+asu <<<"GRANT SELECT ON \`app\_%\`.* TO 'wts_app'@'%'; SHOW WARNINGS;"
 
 step "wts db setup, second run: every step unchanged"
 wts db setup --superuser-env WTS_CI_SUPERUSER --no-save-env | tee "$TMP/setup2.txt"
