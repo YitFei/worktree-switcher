@@ -104,7 +104,8 @@ test("G1 probe on the real server: wts_app cannot drop app; sa, the owner and lo
   const as = (user: string) => mssql.canDropSource(conn("WTS_MS_DB_URL", { user, password: LIVE_PW }), "app");
   assert.match((await as(owner)) ?? "", new RegExp(`${owner} (is a member of db_owner in app|has the right \\w+ in app)`));
   assert.equal(await as(imp), `${imp} has rights on other logins (IMPERSONATE, ALTER or CONTROL)`);
-  assert.equal(await as(alter), `${alter} has the server right ALTER ANY DATABASE`);
+  // ALTER ANY DATABASE implies CREATE ANY DATABASE, which 7p no longer allows either; the probe names the first it sees.
+  assert.match((await as(alter)) ?? "", new RegExp(`^${alter} has the server right (CREATE|ALTER) ANY DATABASE$`));
   // The probe's inference, on the server: the db_owner member could drop app (its rights include it).
   const perms = await value(conn("WTS_MS_DB_URL", { user: owner, password: LIVE_PW }), "USE [app]; SELECT N'wts|' + CAST(HAS_PERMS_BY_NAME(N'app', N'DATABASE', N'CONTROL') AS nvarchar(2)) + N'|.';");
   assert.deepEqual(perms, ["1"]);
