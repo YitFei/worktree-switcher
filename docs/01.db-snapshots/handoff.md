@@ -65,6 +65,8 @@
   - Built: copies are owned by `wts_clone_v1_owner`, a disabled login setup creates with the procedures (never the source's owner, so no ownership chain from a copy reaches the source); `wts_clone_v1`, `wts db setup` (exit 2, before any statement) and the G1 probe refuse while the server option `cross db ownership chaining` or the source's `DB_CHAINING` is on. README 7p records it.
   - CI run [48273855968](https://github.com/YitFei/worktree-switcher/actions/runs/48273855968) (commit 702d1b6, all four jobs green): with the option on and guest in the source, the old ownership let a procedure in the copy change the source row ("hacked"); with `wts_clone_v1_owner` the same procedure fails (Msg 229); clone and setup are refused with the option on, clone with DB_CHAINING on; the live probe refuses in both cases; source checksum unchanged.
   - Known limits: a direct `wts_clone_v1` call (outside wts) leaves its `wts-clone-<copy>-<guid>.bak`, also after a failed RESTORE, and a login calling it in a loop could fill the disk (review minor 1); all copies share one owner login (README 7p residual).
+- **13i is built** (docs only, draft PR into main): README.md "Database snapshots" (setup, wts.json fields, how a worktree gets and loses its copy, a 9-step "Try it" for each engine) and "Hardening" (restricted role per engine, trusted source (7m), the MySQL TRIGGER/EVENT limit, `log_bin_trust_function_creators`, the copy-name prefix, mssql ownership chaining and the shared copy owner, the `.bak` of a direct clone call, mssql host mode, what wts cannot close); two rows in the Commands table; CHANGELOG `[Unreleased]` (feature, guards, `wts prune --yes` as a change, known limits). Every command and field was checked against `src/cli.ts`, `src/config.ts`, `src/commands/db.ts`, `src/db/*.ts` and the CI scripts `test/ci/*.sh`; the wts.json and the proposal shown come from a real run of the built CLI on a fixture repo (postgres and mysql, 2026-12-09).
+  - Not run: the "Try it" steps end to end against real servers (CI does the same commands; the checklist itself was not followed on a clean machine); the `wts switch` and `wts remove` output lines are quoted from the code and CI scripts, not from a new run.
 - Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
 - The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
@@ -91,11 +93,17 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 7. 13g (mysql): built (see above). 13h (mssql) in parallel. What 13h/13i must know:
    - `test/db-config.test.ts` "a database type without a dialect" now uses mssql; 13h removes or retargets it.
    - 13i "Hardening" must carry the mysql items: (a) the restricted user can create and drop triggers and events in the source (TRIGGER and EVENT are needed to copy them; owner's decision, option A, 2026-12-09); (b) the `from` user usually has ALL on the source, so anything holding it can drop it outside wts; (c) the copies' grant pattern (`<prefix>\_%`) also covers any other database with that prefix: keep the prefix for wts copies only (setup warns); (d) a source with triggers or stored functions needs `log_bin_trust_function_creators = ON` when binary logging is on (it already does for its own non-SUPER user); (e) the container's root password is in its environment (6a bypass c).
-8. 13i: README "Database snapshots" and "Hardening" sections, CHANGELOG entry for decision 7c (`prune` needs `--yes`). Note for 13i (decision 7m): say that the source is treated as trusted development data and its functions run as the restricted role while copying, and that `guard: "wts"` no longer allows a superuser admin at create.
+8. 13i: done (see above; was: README "Database snapshots" and "Hardening" sections, CHANGELOG entry for decision 7c (`prune` needs `--yes`). Note for 13i (decision 7m): say that the source is treated as trusted development data and its functions run as the restricted role while copying, and that `guard: "wts"` no longer allows a superuser admin at create.)
 
 13a, 13b, 13d, 13e and 13f share one branch, each depending on the one before.
 
 ## Open items
+
+- 13i follow-ups (not done, outside its docs scope):
+  - Run the README "Try it" checklist once by hand per engine on a clean machine and fix any step that drifts.
+  - A user-facing note on the MCP tools (`wts_init` takes the database fields) is only in the CHANGELOG; the README "Coding agents" section does not mention it.
+  - The README does not describe `wts hook` or MCP changes for databases because there are none; the layer-3 agent hook (G7) is still a proposal for the agent-guards repo.
+  - Known limits not repeated in the README: refused records that nest their reason on retry (13d), G5.3 message lists a port twice, a recreated container makes its copies refused (mentioned), mysql option file may stay in the container after a SIGKILL (13g), a direct `wts_clone_v1` call leaves its `.bak` and could fill the disk (mentioned, not the disk).
 
 - 13e known limits (not fixed):
   - The superuser prompt (hidden password, raw mode) is not unit-tested and was not used in the real run (`--superuser-env` was); try it once by hand in a terminal.

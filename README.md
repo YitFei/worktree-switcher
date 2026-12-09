@@ -31,7 +31,7 @@ http://localhost:5173  ──────┼─▶ worktree fix/upload   (agent 
 
 ## Contents
 - [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) · [Using it in your project](#using-it-in-your-project)
-- [Run mode vs proxy mode](#run-mode-vs-proxy-mode) · [wts.json](#wtsjson)
+- [Run mode vs proxy mode](#run-mode-vs-proxy-mode) · [wts.json](#wtsjson) · [Database snapshots](#database-snapshots)
 - [Commands](#commands) · [The floating button (`wts watch`)](#the-floating-button-wts-watch)
 - [Coding agents (MCP + hook)](#coding-agents-mcp--hook) · [Orca](#orca)
 - [Safety rules](#safety-rules) · [Limitations](#limitations) · [Troubleshooting](#troubleshooting)
@@ -384,6 +384,190 @@ decides **when** your commands run and hands their output to the env; your own s
   they warn and only forget it for the old path. If two worktrees with the same folder name must
   not share, put more than `{worktree}` into the name (e.g. a value from the path).
 
+## Database snapshots
+
+Give every worktree its own copy of your dev database. The first time a worktree starts, wts copies
+the source database (the one you develop against) into a new database named for the worktree, and
+hands its connection string to your services. When you remove the worktree, wts drops the copy.
+PostgreSQL, MySQL and SQL Server are supported; wts runs only the database's own command-line tools
+(no npm dependency).
+
+wts only drops a database it created itself and recorded, and it never drops the source: the copies
+are made and dropped by a restricted role that has no right to drop or alter the source (see
+[Hardening](#hardening)).
+
+### Setup: once per repo, once per machine
+
+**1. Once per repo: add the database to wts.json.**
+
+```
+wts init --mode run --db postgres --from env:DEV_DB_URL --service api --env DATABASE_URL --write
+wts db add postgres --from env:DEV_DB_URL --service api --env DATABASE_URL --write   # wts.json exists
+```
+
+`wts db add <type>` is the same as `wts init --db <type>`; on a repo without wts.json it needs
+`--mode run|proxy` as init does. Without `--write` both print the proposal and write nothing.
+`--from env:NAME` names an environment variable that holds the source's connection string; wts.json
+never holds one. With a running local container that publishes the source's port, wts picks docker
+mode by itself and says so (`--docker none` forces host mode). The file it writes:
+
+```json
+"resources": {
+  "db": { "type": "postgres", "from": "env:DEV_DB_URL", "name": "app_{worktree}",
+          "admin": "env:WTS_DB_URL", "docker": "dev-postgres" }
+},
+"services": {
+  "api": { "dir": "backend", "port": 5000, "cmd": "dotnet run", "env": { "DATABASE_URL": "{db.url}" } }
+}
+```
+
+| field | meaning | default |
+|---|---|---|
+| `type` | `postgres`, `mysql` or `mssql` | no `type` = a command resource (above) |
+| `from` | `env:NAME` of the source connection string | required |
+| `name` | name of the copy; must contain `{worktree}` (lower-cased, anything outside `a-z 0-9 _` becomes `_`); too long a name is an error, never cut | required in a hand-written wts.json; the proposal from `wts init --db` fills in `<source>_{worktree}` |
+| `admin` | `env:NAME` of the restricted role's connection string, created by `wts db setup`; the copy's `{db.url}` carries it | the proposal writes `env:WTS_<RESOURCE>_URL` (`WTS_DB_URL` for `db`); a hand-written entry without `admin` uses `from`, and create then refuses it until `wts db setup` made a restricted role |
+| `docker` | container name: the tools run inside it, nothing is installed on your machine | none (host mode) |
+| `dockerPort` | the server's port inside the container | 5432 / 3306 / 1433 |
+| `allowHosts` | extra local server names (for example a compose service) | `[]` |
+| `guard` | `server` or `wts`; see [Hardening](#hardening) | `server` |
+| `timeoutSec` | one snapshot | 900 |
+
+Env templates may use `{db.name}`, `{db.host}`, `{db.port}`, `{db.user}` and `{db.url}` (the same five
+for every type). `{db.url}` is the admin string in its own format with only the database
+replaced; it is computed when used and never stored. More flags: `--resource KEY` (default `db`),
+`--name`, `--admin`, `--docker-port`, `--allow-host`, `--guard`, `--timeout`, `--overwrite`
+(replaces only that resource and env entry); `wts --help` lists them.
+
+**2. Once per machine: `wts db setup`.** It reads wts.json and, with a superuser connection that
+it keeps in memory for this run only (from `--superuser-env NAME`, or a hidden prompt), creates the
+restricted role (named `wts_<source>`, for example `wts_app`, unless the admin variable already
+names a new user), gives it its rights, saves its connection string to the admin variable, and
+checks, as that role, that it cannot drop or alter the source. Running it again changes nothing and
+prints `unchanged`.
+
+```
+wts db setup                 # every database in wts.json (--resource KEY: one)
+wts db setup --print-sql     # show every statement (passwords as placeholders), change nothing
+wts db setup --superuser-env WTS_SUPERUSER --no-save-env
+```
+
+The superuser string must point at the same server as `from`. On Windows the admin variable is saved
+to your user environment (the value is never shown); on other systems saving is refused: set the
+variable yourself and pass `--no-save-env`. Setup changes only a role it created: an existing user
+or login without wts's marker is refused by name before anything runs, so give the admin variable a
+new name or remove it. Setup never drops or revokes anything.
+
+### How a worktree gets and loses its copy
+
+- **Gets:** the first `wts switch` / `wts restart` (run mode), `wts env` / `wts port` (proxy mode) or
+  agent tool call in a worktree creates the copy before its services start. wts checks first (the
+  variables are set, the server is local, the tools exist, the restricted role cannot drop the
+  source, the name is free), then records it, creates the database, writes an ownership marker into
+  it, copies the data and reads the marker back. Any failure after that rolls the half copy back.
+  An existing database is never taken over: if the name is taken, create refuses.
+- **Loses:** `wts remove` drops the copy of that worktree; `wts prune` lists the copies of worktrees
+  that no longer exist and drops nothing, `wts prune --yes` drops them. The name always comes from
+  wts's own record, and the marker must match right before the drop. A copy that fails a check is
+  listed as refused, never dropped by wts; a person checks it and drops it by hand if it is right, then
+  `wts prune --forget-refused` forgets the record (only when the worktree is gone or the copy is
+  confirmed gone). `wts remove --force` also ends sessions still
+  connected to the copy (PostgreSQL, SQL Server).
+- How each engine copies: PostgreSQL `pg_dump -Fc` into `pg_restore --single-transaction`; MySQL
+  `mysqldump --single-transaction` (routines, triggers, events) into `mysql`; SQL Server a
+  `COPY_ONLY` backup restored under the new name. The source stays online while it is copied.
+
+### Try it
+
+You need Docker, a git repo with one dev server for wts to detect, and wts built or installed. Use a
+throwaway server and a throwaway source `app`, never a database you care about.
+
+1. **Start a throwaway server** (pick a password, keep it out of the repo):
+   `docker run -d --name wts-try -e POSTGRES_PASSWORD=<pw> -p 5432:5432 postgres:16`, or
+   `docker run -d --name wts-try -e MYSQL_ROOT_PASSWORD=<pw> -p 3306:3306 mysql:8.4`, or
+   `docker run -d --name wts-try -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=<pw> -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest`.
+   PostgreSQL must be 14 or newer, MySQL 8.0.21 or newer, SQL Server 2019 or newer, and for SQL
+   Server wts uses docker mode only.
+2. **Make the source**, as the server's superuser (`psql`, `mysql` or `sqlcmd` inside the container),
+   a user `app` that owns a database `app` with a table and a few rows. PostgreSQL:
+   `CREATE ROLE app LOGIN PASSWORD '<app-pw>'; CREATE DATABASE app OWNER app;`. MySQL:
+   `CREATE USER 'app'@'%' IDENTIFIED BY '<app-pw>'; CREATE DATABASE app; GRANT ALL ON app.* TO 'app'@'%';`.
+   SQL Server: `CREATE LOGIN app WITH PASSWORD = '<app-pw>'; CREATE DATABASE app; ALTER AUTHORIZATION ON DATABASE::app TO app;`.
+3. **Point `DEV_DB_URL` at it** (`mysql://app:<app-pw>@localhost:3306/app`,
+   `postgresql://app:<app-pw>@localhost:5432/app`, or
+   `Server=localhost,1433;Database=app;User Id=app;Password=<app-pw>;TrustServerCertificate=True`),
+   and the superuser's string, for this shell only, in `WTS_SUPERUSER` (same format, user `postgres`,
+   `root` or `sa`). Passwords made of letters and digits are safe everywhere; a MySQL password must be printable
+   ASCII without `'`, `"` and `\`.
+4. **Propose.** `wts db add postgres --mode run --from env:DEV_DB_URL --service api --env DATABASE_URL`
+   (or `mysql`, `mssql`; use the service name that the detection prints, `api` here). You will see the detected services, a `found container ... docker mode`
+   note, the wts.json it would write and `(not written; add --write)`. Run it again with `--write`:
+   you will see `wrote ...wts.json` and `next, once per machine: wts db setup`.
+5. **Read the plan.** `wts db setup --print-sql` prints the statements for your engine and creates
+   nothing.
+6. **Set up.** On Windows: `wts db setup --superuser-env WTS_SUPERUSER`; setup saves `WTS_DB_URL` for
+   you. Elsewhere first set `WTS_DB_URL` yourself (the `from` format, user `wts_app`, a password you
+   pick) and add `--no-save-env`. You will see the role created and granted and
+   `check as wts_app: cannot drop or alter app: ok`. Run it again: every line says `unchanged`.
+7. **Create a copy.** `wts switch` in a worktree. You will see `created db (...)`, and in the server a new database
+   `app_<worktree>` with the source's rows; a second worktree gets its own.
+8. **Change the copy.** Insert a row through `{db.url}` (`wts env api` shows it): the source and the
+   other worktree's copy do not change.
+9. **Remove it.** `wts remove` in the first worktree: `dropped db`, and the copy is gone. For a
+   worktree you deleted by hand, `wts prune` lists its copy and drops nothing; `wts prune --yes`
+   drops it. Then clean up with `docker rm -f wts-try`.
+
+### Hardening
+
+wts's guarantee is that **the role that makes and drops copies cannot drop or alter the source**.
+That is enforced by the database server, not by wts alone, and it holds even if wts's own files are
+edited. It does not hold against anything that has other credentials. Read this section before
+pointing wts at a database that matters.
+
+- **The restricted role.** `wts db setup` creates it; nobody types its SQL.
+  - *PostgreSQL:* `LOGIN CREATEDB` and `pg_read_all_data` (so 14 or newer), not a superuser, not the
+    source's owner, not a member of its owner's role. It owns its copies and can drop them, but only
+    the owner can drop or alter the source. If a source table uses row-level security the role also
+    gets `BYPASSRLS`.
+  - *MySQL:* an account `'<role>'@'%'` with `SELECT, SHOW VIEW, TRIGGER, EVENT` on the source, the
+    global `SHOW_ROUTINE` (read-only; without it mysqldump leaves routines out), and every database
+    right but GRANT OPTION on the copy-name pattern. It cannot drop or alter the source, its tables
+    or routines, write its rows, or grant. The probe is deny by default.
+  - *SQL Server (docker mode only):* a login with only `CONNECT SQL`, no user in the source, and
+    `EXECUTE` on two certificate-signed procedures in master, `wts_clone_v1` and `wts_drop_v1`, that
+    make and drop its copies. It cannot create, restore, attach or back up a database itself. In its
+    copy it is a user (read, write, DDL), not `dbo`. Copies are owned by a disabled login,
+    `wts_clone_v1_owner`, shared by all copies, so no ownership chain runs from a copy into the source.
+- **The source is trusted development data.** Copying runs the source's own code (functions, CHECK
+  expressions, defaults, triggers) as the restricted role, with only that role's rights. Point wts
+  only at a source you would run on your own machine. Create refuses an admin role that is a
+  superuser or can drop or alter the source, under both `guard` settings. `guard: "wts"` only skips
+  the same check before each drop; with it a forged record plus a matching marker, written with the
+  source owner's credentials, can make wts drop the source.
+- **MySQL limit.** The restricted user keeps `TRIGGER` and `EVENT` on the source (mysqldump needs
+  them to copy triggers and events), so it **can create and drop triggers and events there**. It
+  cannot change tables, rows or routines. A source with triggers or stored functions needs
+  `log_bin_trust_function_creators = ON` when binary logging is on (the source's own user needs it
+  already); setup warns, and a create that hits it rolls back.
+- **Copy name prefix (MySQL).** Copies are granted by the fixed start of `name`: `app_{worktree}`
+  grants ``app\_%``. That pattern covers every database with that prefix, so keep the prefix for
+  wts copies only; setup warns about databases the pattern already covers. Setup refuses an empty
+  prefix or one that matches the source.
+- **SQL Server.** `cross db ownership chaining` must be off, on the server and on the source
+  (`DB_CHAINING`); setup, create and the probe refuse while it is on. A copy is made by a backup
+  file named `wts-clone-<copy>-<guid>.bak` in the server's backup directory; wts deletes it, but a
+  clone call made by hand leaves the file. Host mode is not supported yet: set `docker`.
+- **What wts cannot close.** The `from` user normally owns the source, and the container's root or
+  `sa` password sits in its environment (`docker inspect`), so anyone or any agent that holds
+  `DEV_DB_URL` or has Docker access can drop the source outside wts. setup warns about that.
+  Keep owner credentials and Docker away from agents, and keep a backup of the source.
+- **Other guards.** The server must be local (`localhost`, a socket or pipe, a published local
+  container; others only through `allowHosts`, which shows in the diff of wts.json). Superuser
+  credentials are never stored. A container that is recreated makes its existing copies refused
+  (each needs a person). `wts prune` needs `--yes` for every resource, command resources included.
+- **Not supported yet:** SQL Server host mode; PostgreSQL below 14; MariaDB and MySQL 9.x (not
+  tested); saving the admin variable on other systems than Windows.
+
 ### Removing a worktree
 
 - `wts remove [worktree]` — done with a worktree (the current one, or another by folder name or
@@ -415,6 +599,8 @@ decides **when** your commands run and hands their output to the env; your own s
 | `wts proxy` | Proxy mode: runs only the forwarder, without the button. |
 | `wts focus [path]` | Tells a running `wts watch` which worktree you are on (for editor integrations). |
 | `wts init --mode run\|proxy [--write] [--overwrite]` | Detects the dev servers and proposes (or writes) a wts.json. |
+| `wts init --db <type> ...` / `wts db add <type> ...` | Adds a database per worktree to wts.json; see [Database snapshots](#database-snapshots). |
+| `wts db setup [--resource KEY] [--superuser-env NAME] [--print-sql] [--no-save-env]` | Once per machine: creates the restricted database role and checks it cannot drop the source. |
 | `wts setup [--uninstall] [--dry-run] [--no-mcp] [--no-hook]` | Registers the MCP server and the hook in Claude Code. |
 | `wts --version` | The installed version. |
 | `wts mcp` / `wts hook` | The MCP server (stdio) and the Claude Code PreToolUse hook. Your agent starts these, not you. |
@@ -528,14 +714,17 @@ dev servers or ports for local worktrees. wts fills that gap:
 - The proxy never takes a port that another program already serves; it waits until the port is
   free. It only accepts connections from this machine.
 - Locks (`wts lock`) stop other worktrees and agents from switching away from what you are testing.
-- Docker and other shared infrastructure are never touched.
+- Docker is never started, stopped or changed, and other shared infrastructure is never touched.
+  The one use: with a database resource that sets `docker` (docker mode), wts runs the database's
+  own tools (`pg_dump`, `mysqldump`, `sqlcmd`, ...) with `docker exec` inside that named container,
+  and reads `docker ps`, `docker port` and `docker inspect` to find and check it.
 - State lives in two places:
   - `<git-common-dir>/wts/`, shared by all worktrees of a repo: state, lock, assigned ports, logs.
   - `~/.wts/`: button preferences and position, remembered projects.
 
 ## Limitations
 
-- Windows only for now.
+- Windows only for now (the database copies also run in CI on Linux; saving the admin variable is Windows-only).
 - Auto mode depends on Orca's internal state database.
 - Proxy mode needs every backend to accept a port other than its fixed one.
 - The hook matches command text, so commands hidden inside quotes (`bash -c "…"`) are not caught.
