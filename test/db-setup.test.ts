@@ -218,8 +218,8 @@ test("B9 (decision 7n): an existing role without the wts role marker is refused 
   // Unit: the builder refuses it too, before any step.
   const base = { type: "postgres" as const, version: 160004, owner: "app", rowSecurity: false, fromSuper: false, fromMember: false, publicConnect: true, trust: "" };
   const role = { super: false, login: true, createdb: true, createrole: false, bypassrls: false, inherit: true, readAll: true, readAllUsable: true, connect: true, ownerMember: false, verifier: scramVerifier("pw"), comment: "" };
-  assert.throws(() => pgSetupPlan({ ...base, role }, { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "X" }), /already exists and was not created by wts db setup/);
-  assert.equal(pgSetupPlan({ ...base, role: { ...role, comment: roleMarker("wts_app") } }, { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "X" })[0].status, "unchanged");
+  assert.throws(() => pgSetupPlan({ ...base, role }, { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "X", nameTemplate: "app_{worktree}" }), /already exists and was not created by wts db setup/);
+  assert.equal(pgSetupPlan({ ...base, role: { ...role, comment: roleMarker("wts_app") } }, { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "X", nameTemplate: "app_{worktree}" })[0].status, "unchanged");
 });
 
 test("G8 rule 4: an existing superuser role, or a member of the source owner's role, is refused and nothing is run", async () => {
@@ -272,7 +272,7 @@ test("--print-sql: every statement with its condition, the password as a placeho
 // ---- G8 rule 3: the static builder test ---------------------------------------------------------
 
 test("G8: no setup statement contains DROP, REVOKE, ALTER DATABASE or OWNER", () => {
-  const req = { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "DEV_DB_URL" };
+  const req = { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "DEV_DB_URL", nameTemplate: "app_{worktree}" };
   const out: string[] = [...pgPrintSql(req)];
   const b = [true, false];
   for (const rowSecurity of b) for (const publicConnect of b) {
@@ -292,7 +292,7 @@ test("G8: no setup statement contains DROP, REVOKE, ALTER DATABASE or OWNER", ()
 });
 
 test("setup plan: an existing role gets only what differs", () => {
-  const req = { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "DEV_DB_URL" };
+  const req = { role: "wts_app", password: "pw", source: "app", fromUser: "app", fromEnv: "DEV_DB_URL", nameTemplate: "app_{worktree}" };
   const base = { type: "postgres" as const, version: 160004, owner: "app", rowSecurity: true, fromSuper: false, fromMember: false, publicConnect: true, trust: "" };
   const role = { super: false, login: true, createdb: false, createrole: false, bypassrls: false, inherit: true, readAll: true, readAllUsable: true, connect: false, ownerMember: false, verifier: scramVerifier("old"), comment: roleMarker("wts_app") };
   const steps = pgSetupPlan({ ...base, role }, req, () => "V");

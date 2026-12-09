@@ -1,8 +1,9 @@
 // What one database type knows (tools, SQL, marker, probe, connection-string format). The
 // database driver (driver.ts) owns the order of the steps and every guard, once for all types; a
-// dialect only does what it is asked. Dialects register in DIALECTS (postgres: 13d; mysql 13g, mssql 13h).
+// dialect only does what it is asked. Dialects register in DIALECTS (postgres: 13d; mysql: 13g; mssql 13h).
 import type { DbType } from "../config.js";
 import type { DockerTarget } from "./docker.js";
+import { mysql } from "./mysql.js";
 import { postgres } from "./postgres.js";
 
 /** A parsed connection string. `password` is kept in memory only, for redact(). */
@@ -22,7 +23,7 @@ export interface Conn {
   /** The container, for messages; docker mode when set. */
   docker?: string;
   dockerPort: number;
-  /** Docker mode: the checked local endpoint and the container's PG* names to clear (set by the driver after G5). */
+  /** Docker mode: the checked local endpoint and the container's client variable names to clear (set by the driver after G5). */
   dockerTarget?: DockerTarget;
 }
 
@@ -64,6 +65,8 @@ export interface SetupRequest {
   fromUser: string;
   /** The `from` variable's name, for messages. */
   fromEnv: string;
+  /** The resource's `name` template (mysql grants the copies by its fixed prefix). */
+  nameTemplate: string;
 }
 
 /** What setup read as the superuser; only the dialect that made it reads its fields. */
@@ -105,7 +108,7 @@ export interface DialectSetup {
 }
 
 /** The dialect of each type. A type without one loads from wts.json but cannot be created yet. */
-export const DIALECTS: Partial<Record<DbType, Dialect>> = { postgres };
+export const DIALECTS: Partial<Record<DbType, Dialect>> = { postgres, mysql };
 
 // The docker helpers live in docker.ts; re-exported here for the callers and tests that import them from the dialect.
 export { dockerSources } from "./docker.js";

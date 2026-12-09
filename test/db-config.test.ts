@@ -92,11 +92,11 @@ test("neededKeys of a database resource come from the services' env only", () =>
 test("a database type without a dialect: the first start refuses and records nothing", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wts-dbcfg-"));
   const store = new Store(path.join(root, "git-common"));
-  // postgres has its dialect since 13d; mysql gets one in 13g.
-  const config = parseConfig(text({ ...DB, type: "mysql" }), "wts.json");
+  // postgres has its dialect since 13d, mysql since 13g; mssql gets one in 13h.
+  const config = parseConfig(text({ ...DB, type: "mssql" }), "wts.json");
   await assert.rejects(ensureResources({ current: root, worktrees: [root], store, config }), (e: unknown) => {
     assert.ok(e instanceof WtsError);
-    assert.equal(e.message, "resources.db: mysql databases are not supported by this version of wts yet");
+    assert.equal(e.message, "resources.db: mssql databases are not supported by this version of wts yet");
     return true;
   });
   assert.equal(fs.existsSync(path.join(store.dir, "resources.json")), false);

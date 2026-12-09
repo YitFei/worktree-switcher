@@ -7,8 +7,8 @@
 // an endpoint removed from the docker client's environment. An address says only where an engine
 // is, not which one (review of 229a1c0: a second local engine, B5; a UNC pipe to another host, B8),
 // so a copy is bound to the engine ID and container ID recorded at create, and every later use
-// compares them. A tool inside the container gets no PG* variable of the container's own
-// environment except the ones wts passes (review M13).
+// compares them. A tool inside the container gets no client variable (PG*, MYSQL*) of the
+// container's own environment except the ones wts passes (review M13, 13g).
 import { execFileSync } from "node:child_process";
 
 /** The variables that choose or configure the Docker endpoint. -H is passed instead. */
@@ -75,6 +75,14 @@ export function dockerEndpoint(env: NodeJS.ProcessEnv = process.env): string {
   return out.trim();
 }
 
+/**
+ * The variables a database client reads besides its arguments: libpq's PG* (13d review M13) and
+ * MySQL's MYSQL* / LIBMYSQL_* (MYSQL_HOST, MYSQL_PWD, MYSQL_TCP_PORT, MYSQL_TEST_LOGIN_FILE, ...).
+ * Inherited ones are dropped on the host (ToolCall.dropEnv); the container's own are cleared with
+ * `env -u` unless wts passes them.
+ */
+export const CLIENT_ENV = /^(PG|MYSQL|LIBMYSQL_)/i;
+
 /** The engine and container a copy was made in: recorded at create, compared at every later use. */
 export interface DockerIds {
   engineId: string;
@@ -85,7 +93,7 @@ export interface DockerIds {
 export interface DockerTarget extends DockerIds {
   container: string;
   endpoint: string;
-  /** PG* variables of the container's own environment; cleared with `env -u` unless wts passes them. */
+  /** Client variables (CLIENT_ENV) of the container's own environment; cleared with `env -u` unless wts passes them. */
   unset: string[];
 }
 
@@ -114,7 +122,7 @@ export function dockerTarget(container: string, env: NodeJS.ProcessEnv = process
     // engineOnly: a read-only existence check after a recreate (prune --forget-refused), never a drop.
     if (!opts.engineOnly && expect.containerId !== c.id) throw new DockerMismatch(`container ${container} is not the one the copy was made in (id ${short(c.id)}, recorded ${short(expect.containerId)})`); // guard:G5.4
   }
-  return { container, endpoint, engineId, containerId: c.id, unset: c.envNames.filter((n) => /^PG/i.test(n)) };
+  return { container, endpoint, engineId, containerId: c.id, unset: c.envNames.filter((n) => CLIENT_ENV.test(n)) };
 }
 
 function short(id: string | undefined): string {

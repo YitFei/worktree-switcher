@@ -3,6 +3,7 @@
 // through its environment; in docker mode through `docker exec -e NAME`, which takes the value
 // from the docker client's own environment, never from argv. Replaced by tests (`tools`).
 import { spawn } from "node:child_process";
+import type { Transform } from "node:stream";
 import { mergeEnv } from "../env.js";
 import { killTree } from "../platform/win.js";
 import { DOCKER_ENDPOINT_ENV, type DockerTarget } from "./docker.js";
@@ -20,13 +21,18 @@ export interface ToolCall {
   dropEnv?: RegExp;
   /** Text written to the tool's stdin (SQL for psql). */
   stdin?: string;
+  /** The tool's name in messages when argv[0] is a wrapper (mysql in docker mode runs under `sh -c`). */
+  label?: string;
 }
 
 export interface ToolRunner {
   /** Run one tool; resolves with its stdout, rejects with its stderr when it fails. */
   run(call: ToolCall, timeoutSec: number): Promise<string>;
-  /** Run `from` with its stdout piped into `to`'s stdin (dump into restore); stderr lines go to `log`. */
-  pipe(from: ToolCall, to: ToolCall, timeoutSec: number, log: (line: string) => void): Promise<void>;
+  /**
+   * Run `from` with its stdout piped into `to`'s stdin (dump into restore); stderr lines go to `log`.
+   * `through` transforms the stream on the way (mysql: DEFINER clauses removed).
+   */
+  pipe(from: ToolCall, to: ToolCall, timeoutSec: number, log: (line: string) => void, through?: Transform): Promise<void>;
 }
 
 /**
@@ -60,7 +66,7 @@ function start(call: ToolCall) {
 }
 
 /** The tool's name for messages: "psql", or "psql in container dev-postgres". */
-const label = (call: ToolCall) => `${call.argv[0]}${call.docker ? ` in container ${call.docker}` : ""}`;
+const label = (call: ToolCall) => `${call.label ?? call.argv[0]}${call.docker ? ` in container ${call.docker}` : ""}`;
 
 function failure(call: ToolCall, code: number | null, stderr: string, timedOut: boolean, timeoutSec: number): Error {
   if (timedOut) return new Error(`${label(call)} stopped after ${timeoutSec}s`);
@@ -100,7 +106,7 @@ export const tools: ToolRunner = {
     });
   },
 
-  pipe(from, to, timeoutSec, log) {
+  pipe(from, to, timeoutSec, log, through) {
     return new Promise((resolve, reject) => {
       const a = start(from);
       const b = start(to);
@@ -112,7 +118,13 @@ export const tools: ToolRunner = {
         timedOut = true;
         for (const c of [a, b]) if (c.pid) killTree(c.pid);
       }, timeoutSec * 1000);
-      a.stdout.pipe(b.stdin);
+      if (through) {
+        through.on("error", (e) => {
+          startErr ??= new Error(`${label(from)} | ${label(to)}: ${e.message}`);
+          for (const o of [a, b]) if (o.pid) killTree(o.pid);
+        });
+        a.stdout.pipe(through).pipe(b.stdin);
+      } else a.stdout.pipe(b.stdin);
       b.stdin.on("error", () => {});
       b.stdout.resume();
       [a, b].forEach((c, i) => {
