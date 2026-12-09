@@ -8,6 +8,7 @@ import { WtsError } from "../src/errors.js";
 import { Store } from "../src/state.js";
 import { ensureResources } from "../src/commands/resources.js";
 import { neededKeys } from "../src/resources.js";
+import { DIALECTS } from "../src/db/dialect.js";
 
 const DB = { type: "postgres", from: "env:DEV_DB_URL", name: "app_{worktree}" };
 const SERVICES = { api: { port: 47921, cmd: "node api.cjs", env: { DATABASE_URL: "{db.url}" } } };
@@ -92,12 +93,18 @@ test("neededKeys of a database resource come from the services' env only", () =>
 test("a database type without a dialect: the first start refuses and records nothing", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wts-dbcfg-"));
   const store = new Store(path.join(root, "git-common"));
-  // postgres has its dialect since 13d, mysql since 13g; mssql gets one in 13h.
+  // Every type has a dialect since 13h, so one is taken out of the registry for this test only.
   const config = parseConfig(text({ ...DB, type: "mssql" }), "wts.json");
-  await assert.rejects(ensureResources({ current: root, worktrees: [root], store, config }), (e: unknown) => {
-    assert.ok(e instanceof WtsError);
-    assert.equal(e.message, "resources.db: mssql databases are not supported by this version of wts yet");
-    return true;
-  });
+  const mssql = DIALECTS.mssql;
+  delete DIALECTS.mssql;
+  try {
+    await assert.rejects(ensureResources({ current: root, worktrees: [root], store, config }), (e: unknown) => {
+      assert.ok(e instanceof WtsError);
+      assert.equal(e.message, "resources.db: mssql databases are not supported by this version of wts yet");
+      return true;
+    });
+  } finally {
+    DIALECTS.mssql = mssql;
+  }
   assert.equal(fs.existsSync(path.join(store.dir, "resources.json")), false);
 });

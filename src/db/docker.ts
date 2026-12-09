@@ -11,6 +11,7 @@
 // container's own environment except the ones wts passes (review M13, 13g).
 import { execFileSync } from "node:child_process";
 
+
 /** The variables that choose or configure the Docker endpoint. -H is passed instead. */
 export const DOCKER_ENDPOINT_ENV = /^DOCKER_(HOST|CONTEXT|CONFIG|TLS|TLS_VERIFY|CERT_PATH)$/i;
 
@@ -77,11 +78,13 @@ export function dockerEndpoint(env: NodeJS.ProcessEnv = process.env): string {
 
 /**
  * The variables a database client reads besides its arguments: libpq's PG* (13d review M13) and
- * MySQL's MYSQL* / LIBMYSQL_* (MYSQL_HOST, MYSQL_PWD, MYSQL_TCP_PORT, MYSQL_TEST_LOGIN_FILE, ...).
+ * MySQL's MYSQL* / LIBMYSQL_* (MYSQL_HOST, MYSQL_PWD, MYSQL_TCP_PORT, MYSQL_TEST_LOGIN_FILE, ...),
+ * sqlcmd's SQLCMD* (SQLCMDINI runs a script at start; SQLCMDSERVER/USER/DBNAME pick the target) and
+ * the ODBC driver's ODBC* (13h).
  * Inherited ones are dropped on the host (ToolCall.dropEnv); the container's own are cleared with
  * `env -u` unless wts passes them.
  */
-export const CLIENT_ENV = /^(PG|MYSQL|LIBMYSQL_)/i;
+export const CLIENT_ENV = /^(PG|MYSQL|LIBMYSQL_|SQLCMD|ODBC)/i;
 
 /** The engine and container a copy was made in: recorded at create, compared at every later use. */
 export interface DockerIds {
@@ -89,7 +92,7 @@ export interface DockerIds {
   containerId: string;
 }
 
-/** Where a tool runs in docker mode: the container, the checked endpoint, its IDs, and the container's PG* names to clear. */
+/** Where a tool runs in docker mode: the container, the checked endpoint, its IDs, and the container's tool variable names to clear. */
 export interface DockerTarget extends DockerIds {
   container: string;
   endpoint: string;

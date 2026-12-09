@@ -61,10 +61,14 @@ export const databaseDriver: ResourceDriver = {
     console.error(`creating ${name} for ${path.basename(ctx.current)}: ${d.type} snapshot ${from.database} -> ${database}${res.docker ? ` (docker ${res.docker})` : ""}`);
     try {
       // 2c-2e.
-      await d.createDatabase(conn, database);
+      // mssql (createsBySnapshot): the clone procedure creates the database and writes the marker (6c, 7p).
       const marker = { wts: storeId, worktree: ctx.current, database, source: from.database };
-      await d.writeMarker(conn, database, formatMarker({ ...marker, created: rec.createdAt }));
-      await d.snapshot(conn, from.database, database, res.timeoutSec, (line) => console.error(`  ${name}| ${redact(line, secrets)}`));
+      const text = formatMarker({ ...marker, created: rec.createdAt });
+      if (!d.createsBySnapshot) {
+        await d.createDatabase(conn, database);
+        await d.writeMarker(conn, database, text);
+      }
+      await d.snapshot(conn, from.database, database, res.timeoutSec, (line) => console.error(`  ${name}| ${redact(line, secrets)}`), d.createsBySnapshot ? text : undefined);
       const back = markerRefusal(await d.readMarker(conn, database), marker);
       if (back) throw new Error(`the marker read back from ${database} does not match: ${back}`);
     } catch (e) {
@@ -207,7 +211,7 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
     if (bad) return refuse(bad);
     console.log(`dropping ${name} of ${path.basename(worktree)}: ${db.database} (${db.type}${db.docker ? `, docker ${db.docker}` : ""})`);
     console.log(`  ${name}| marker ok: wts ${ctx.store.id()}, worktree ${worktree}, source ${db.source}`);
-    await d.dropDatabase(conn, db.database, { force: opts.force });
+    await d.dropDatabase(conn, db.database, { force: opts.force, marker: marker! });
     return null;
   } catch (e) {
     if (e instanceof DockerMismatch) return refuse(e.message);

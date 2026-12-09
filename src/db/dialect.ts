@@ -3,6 +3,7 @@
 // dialect only does what it is asked. Dialects register in DIALECTS (postgres: 13d; mysql: 13g; mssql 13h).
 import type { DbType } from "../config.js";
 import type { DockerTarget } from "./docker.js";
+import { mssql } from "./mssql.js";
 import { mysql } from "./mysql.js";
 import { postgres } from "./postgres.js";
 
@@ -35,6 +36,12 @@ export interface Dialect {
   systemDatabases: readonly string[];
   /** Local server names besides localhost, 127.0.0.1 and ::1 (e.g. mssql "." and "(local)"). */
   localHosts: readonly string[];
+  /**
+   * The snapshot creates the database itself (mssql RESTORE, inside the clone procedure): the driver
+   * then skips createDatabase and writeMarker and passes the marker to the snapshot, which writes it
+   * (README 2c, 6c, 7p).
+   */
+  createsBySnapshot?: boolean;
   /** Parse a connection string of this type. Throws on one it cannot read (the message must not carry the string). */
   parse(url: string): ConnInfo;
   /** `url` with only the database replaced, in its own format ({db.url}). */
@@ -48,9 +55,13 @@ export interface Dialect {
   writeMarker(conn: Conn, database: string, marker: string): Promise<void>;
   /** The marker text, or null when the database has none. */
   readMarker(conn: Conn, database: string): Promise<string | null>;
-  /** Copy `source` into the existing, empty `database`. Progress lines go to `log`. */
-  snapshot(conn: Conn, source: string, database: string, timeoutSec: number, log: (line: string) => void): Promise<void>;
-  dropDatabase(conn: Conn, database: string, opts: { force: boolean }): Promise<void>;
+  /**
+   * Copy `source` into the existing, empty `database`; with createsBySnapshot, create `database`
+   * and write `marker` into it. Progress lines go to `log`.
+   */
+  snapshot(conn: Conn, source: string, database: string, timeoutSec: number, log: (line: string) => void, marker?: string): Promise<void>;
+  /** `marker`: the marker text the driver just checked (G3); a dialect that can drops only while it is unchanged (mssql: one batch). */
+  dropDatabase(conn: Conn, database: string, opts: { force: boolean; marker?: string }): Promise<void>;
   /** What `wts db setup` needs of this type (8b); a type without it cannot be set up yet. */
   setup?: DialectSetup;
 }
@@ -108,7 +119,7 @@ export interface DialectSetup {
 }
 
 /** The dialect of each type. A type without one loads from wts.json but cannot be created yet. */
-export const DIALECTS: Partial<Record<DbType, Dialect>> = { postgres, mysql };
+export const DIALECTS: Partial<Record<DbType, Dialect>> = { postgres, mysql, mssql };
 
 // The docker helpers live in docker.ts; re-exported here for the callers and tests that import them from the dialect.
 export { dockerSources } from "./docker.js";
