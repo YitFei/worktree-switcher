@@ -45,7 +45,7 @@ source_sum() {
 SELECT 'prop|' + name + '|' + CAST(value AS nvarchar(4000)) FROM app.sys.extended_properties WHERE class = 0 ORDER BY name;
 SELECT 'obj|' + o.name + '|' + o.type + '|' + CONVERT(varchar(30), o.modify_date, 126) FROM app.sys.objects o WHERE o.is_ms_shipped = 0 ORDER BY o.name;
 SELECT 'user|' + p.name + '|' + p.type + '|' + COALESCE(CONVERT(varchar(200), p.sid, 1), '') FROM app.sys.database_principals p ORDER BY p.name;" ||
-    fail "source_sum: reading the database failed"
+    { cat "$part.db" >&2; fail "source_sum: reading the database failed"; }
   grep -q '^app|app|ONLINE|MULTI_USER|' "$part.db" || fail "source_sum: the database row was not read"
   grep -q '^obj|items|U |' "$part.db" || fail "source_sum: the items table was not read"
   cat "$part.rows" "$part.db" | sha256sum | cut -d' ' -f1

@@ -840,3 +840,56 @@ test("store id: created once, the same for every Store of the repo; a damaged fi
   fs.writeFileSync(path.join(dir, "wts", "id"), "nope");
   assert.throws(() => new Store(dir).id(), (e: unknown) => e instanceof WtsError && /is damaged/.test(e.message));
 });
+
+// ---- a dialect whose snapshot creates the database (mssql RESTORE, slice 13h) ----------------
+
+test("createsBySnapshot: no createDatabase; the marker is written after the snapshot, and the drop gets the checked marker", async () => {
+  const { a, store, ctx } = setup();
+  const d = DIALECTS.postgres!;
+  let dropMarker: string | undefined;
+  DIALECTS.postgres = {
+    ...d,
+    createsBySnapshot: true,
+    async snapshot(conn, source, db, t, log) {
+      await d.snapshot(conn, source, db, t, log);
+      server.dbs.set(db, { marker: "restored from the source: its own property" });
+    },
+    async dropDatabase(conn, db, opts) {
+      dropMarker = opts.marker;
+      await d.dropDatabase(conn, db, opts);
+    },
+  };
+  const r = await run(() => ensureResources(ctx(a)));
+  assert.equal(r.error, undefined, r.error?.message);
+  assert.deepEqual(server.calls, ["checkTools", "canDropSource app", "exists app_feat_login", "snapshot app->app_feat_login", "writeMarker app_feat_login", "readMarker app_feat_login"]);
+  const marker = server.dbs.get("app_feat_login")!.marker!;
+  assert.match(marker, new RegExp(`^wts-owner:v1:\{"wts":"${store.id()}"`), "the restored property is overwritten");
+  const drop = await dropOf(ctx(a), a);
+  assert.equal(drop.error, undefined, drop.error?.message);
+  assert.equal(dropMarker, marker, "the drop is told which marker was checked");
+  assert.equal(server.dbs.has("app_feat_login"), false);
+});
+
+test("createsBySnapshot: a restore that fails before the database exists records nothing; one left without a marker is refused, never dropped", async () => {
+  const { a, store, ctx } = setup();
+  const d = DIALECTS.postgres!;
+  DIALECTS.postgres = { ...d, createsBySnapshot: true };
+  server.fail.snapshot = "RESTORE failed: disk full";
+  const r = await run(() => ensureResources(ctx(a)));
+  assert.equal(r.error?.message, "resources.db: create failed (RESTORE failed: disk full); the half copy was dropped. Nothing was started.");
+  assert.equal(readResourceMap(store.dir)[a], undefined);
+  // A restore that left the database behind (RESTORING: no marker can be read): refused, kept.
+  DIALECTS.postgres = {
+    ...d,
+    createsBySnapshot: true,
+    async snapshot(conn, source, db, t, log) {
+      server.dbs.set(db, { marker: null });
+      await d.snapshot(conn, source, db, t, log);
+    },
+  };
+  const left = await run(() => ensureResources(ctx(a)));
+  assert.match(left.error!.message, /the half copy could not be dropped \(no wts marker in it\)/);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.equal(readResourceMap(store.dir)[a].db.phase, "refused");
+  assert.ok(!server.calls.some((c) => c.startsWith("dropDatabase")), server.calls.join(","));
+});
