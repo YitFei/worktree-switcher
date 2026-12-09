@@ -68,6 +68,12 @@ test("no statement uses \"...\" (QUOTED_IDENTIFIER), and every system object is 
   }
 });
 
+test("every quote in the procedures is part of an N'...' literal (a stray ' ends a message early and the rest parses as code; CI Msg 132)", () => {
+  const stray = (p: string) => code(p).replace(/N''/g, "").includes("'");
+  for (const p of [CLONE_PROC, DROP_PROC]) assert.equal(stray(p), false);
+  assert.equal(stray(CLONE_PROC.replace("of the copies is missing", "of the copies' is missing")), true, "the check can say no");
+});
+
 test("no line of a statement starts with a value: a payload can never become GO or a :command", () => {
   for (const s of statements()) {
     for (const line of s.split("\n")) assert.match(line, /^(SET |SELECT |USE \[|IF |BEGIN |ELSE |EXEC |CREATE |ALTER |GRANT |COMMIT |ADD SIGNATURE |DECLARE @n sysname = N'wts_source:' )/, line);
@@ -278,7 +284,7 @@ test("7p: a clone that fails after BACKUP names its backup file before the error
 });
 
 test("7p: the clone procedure's text is pinned; it takes no path, refuses odd names, other sources, taken copies, and never makes the caller dbo", () => {
-  assert.equal(CLONE_HASH, "3C1644585D5F9D9C7D4A535E3B54A1450EB0B2B82C962EE3456304B75E82C671");
+  assert.equal(CLONE_HASH, "4D491101118547A96A79623B376FAE5AAE33F3017C9F464C339DC3B9D96DB29D");
   assert.ok(!/[^\x20-\x7e]/.test(CLONE_PROC), "one line of printable ASCII");
   assert.match(CLONE_PROC, /^CREATE PROCEDURE \[dbo\]\.\[wts_clone_v1\] @source nvarchar\(256\), @copy nvarchar\(256\), @marker nvarchar\(4000\) AS BEGIN /);
   for (const r of [

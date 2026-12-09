@@ -349,7 +349,10 @@ export const mssql: Dialect = {
 
 const BIN = "COLLATE Latin1_General_100_BIN2";
 const SYSTEM = "(N'master', N'model', N'msdb', N'tempdb')";
-const refusal = (proc: string, why: string) => `BEGIN RAISERROR(N'${proc}: refused: ${why}', 16, 1); RETURN 1; END;`;
+const refusal = (proc: string, why: string) => {
+  if (!/^[\x20-\x7e]*$/.test(why) || /['%]/.test(why)) throw new Error(`refusal text must be plain ASCII without ' or %: ${why}`); // a quote would end the T-SQL literal
+  return `BEGIN RAISERROR(N'${proc}: refused: ${why}', 16, 1); RETURN 1; END;`;
+};
 /** The checks both procedures start with: plain names, and a session that runs as the login that connected. */
 const plainName = (v: string) => `${v} IS NULL OR LEN(${v}) = 0 OR LEN(${v}) > 128 OR ${v} ${BIN} LIKE N'%[^A-Za-z0-9_$.-]%'`;
 const SESSION_CHECK = (proc: string) => `IF @caller IS NULL OR @sid IS NULL OR SUSER_SNAME() <> @caller ${refusal(proc, "the session does not run as the login that connected")}`;
@@ -383,9 +386,9 @@ export const CLONE_PROC = [
   RECORDED_SOURCE,
   `IF @rec IS NULL OR @rec ${BIN} <> @source ${BIN} ${refusal(CLONE, "not the source wts db setup recorded for this login")}`,
   `IF NOT EXISTS (SELECT 1 FROM sys.databases d WHERE d.name = @source AND d.database_id > 4 AND d.name NOT IN ${SYSTEM} AND d.state = 0 AND d.source_database_id IS NULL) ${refusal(CLONE, "the source is not an online user database")}`,
-  `IF ${chainingOn("@source")} = 1 ${refusal(CLONE, "cross-database ownership chaining is on (the server option or the source's DB_CHAINING), so a copy could reach the source; turn it off")}`,
+  `IF ${chainingOn("@source")} = 1 ${refusal(CLONE, "cross-database ownership chaining is on (the server option, or DB_CHAINING on the source), so a copy could reach the source; turn it off")}`,
   `SELECT @owner = SUSER_SNAME(d.owner_sid) FROM sys.databases d WHERE d.name = @source; IF @owner IS NULL ${refusal(CLONE, "the owner of the source is not a login")}`,
-  `IF SUSER_ID(N'${OWNER}') IS NULL OR @owner = N'${OWNER}' ${refusal(CLONE, "the copies' owner login is missing or owns the source")}`,
+  `IF SUSER_ID(N'${OWNER}') IS NULL OR @owner = N'${OWNER}' ${refusal(CLONE, "the owner login of the copies is missing or owns the source")}`,
   "SET @q = N'SELECT @u = name FROM ' + QUOTENAME(@source) + N'.sys.database_principals WHERE sid = @s'; EXEC sys.sp_executesql @q, N'@u sysname OUTPUT, @s varbinary(85)', @u = @u OUTPUT, @s = @sid;",
   `IF @u = N'dbo' OR @owner = @caller ${refusal(CLONE, "the caller owns the source")}`,
   `IF DB_ID(@copy) IS NOT NULL OR @copy IN ${SYSTEM} OR @copy = @source ${refusal(CLONE, "the copy name is taken")}`,
