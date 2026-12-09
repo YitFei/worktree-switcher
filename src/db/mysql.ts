@@ -40,8 +40,11 @@ export const MARKER_TABLE = "_wts_owner";
 export const SOURCE_PRIVILEGES = ["SELECT", "SHOW VIEW", "TRIGGER", "EVENT"] as const;
 /** Table- and column-level rights on the source that change nothing. */
 const SOURCE_TABLE_PRIVILEGES = ["SELECT", "SHOW VIEW", "TRIGGER"];
-/** Global rights the restricted user may have (USAGE = none). */
-const GLOBAL_PRIVILEGES = ["USAGE"];
+/**
+ * Global rights the restricted user may have: USAGE (none) and SHOW_ROUTINE, which only shows the
+ * definitions of stored routines (without it mysqldump --routines skips them silently: first CI run).
+ */
+const GLOBAL_PRIVILEGES = ["USAGE", "SHOW_ROUTINE"];
 /** What it needs on its copies (every database-level right but GRANT OPTION). */
 export const COPY_PRIVILEGES = [
   "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "REFERENCES", "INDEX", "ALTER", "CREATE TEMPORARY TABLES",
@@ -192,6 +195,11 @@ export const sql = {
     `SELECT 'db', COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ${literal(db)};\n` +
     `SELECT 'table', COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${literal(db)} AND TABLE_NAME = ${literal(MARKER_TABLE)};`,
   readMarker: (db: string) => `SELECT HEX(v) FROM ${ident(db)}.${MARKER_TABLE} WHERE k = 'marker';`,
+  /** What a database holds, one row: base tables (the marker table not counted), views, triggers, routines, events. */
+  counts: (db: string) =>
+    `SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${literal(db)} AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME <> ${literal(MARKER_TABLE)}), ` +
+    `(SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ${literal(db)}), (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ${literal(db)}), ` +
+    `(SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ${literal(db)}), (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ${literal(db)});`,
   drop: (db: string) => `SET SESSION lock_wait_timeout = ${LOCK_WAIT_SEC};\nDROP DATABASE ${ident(db)};`,
   /**
    * G1 probe (6a): who the session is, whether the source is visible, and every grant row the
@@ -324,6 +332,15 @@ export function definerStripper(): Transform {
   });
 }
 
+const COUNTED = ["tables", "views", "triggers", "routines", "events"];
+
+/** Which kinds of object the copy has fewer or more of than the source, or null. */
+export function countGap(source: string[] | undefined, copy: string[] | undefined): string | null {
+  if (source?.length !== 5 || copy?.length !== 5 || ![...source, ...copy].every((n) => /^\d+$/.test(n))) return "the object counts could not be read";
+  const diff = COUNTED.filter((_, i) => source[i] !== copy[i]).map((k) => `${k} ${copy[COUNTED.indexOf(k)]} of ${source[COUNTED.indexOf(k)]}`);
+  return diff.length ? diff.join(", ") : null;
+}
+
 /** mysqldump of `source` into mysql connected to `database` (4c, 9): one consistent snapshot, the marker table skipped. */
 export function snapshotCalls(conn: Conn, source: string, database: string, file?: string): { dump: ToolCall; restore: ToolCall } {
   ident(source);
@@ -422,6 +439,10 @@ export const mysql: Dialect = {
       const { dump, restore } = snapshotCalls(conn, source, database, file);
       await tools.pipe(dump, restore, timeoutSec, log, definerStripper());
     });
+    // mysqldump leaves out what the user may not see without an error (routines without
+    // SHOW_ROUTINE, first CI run), so the copy must hold as many objects as the source.
+    const gap = countGap((await query(conn, sql.counts(source)))[0], (await query(conn, sql.counts(database)))[0]);
+    if (gap) throw new Error(`the copy is incomplete: ${gap} (a right of ${conn.info.user} is missing: run \`wts db setup\`)`);
   },
 
   async dropDatabase(conn, database) {
@@ -474,6 +495,7 @@ export const setupSql = {
   createUser: (role: string, password: string) => `CREATE USER ${account(role)} IDENTIFIED BY ${textString(password)} COMMENT ${textString(roleMarker(role))};`,
   alignPassword: (role: string, password: string) => `ALTER USER ${account(role)} IDENTIFIED BY ${textString(password)} ACCOUNT UNLOCK;`,
   grantSource: (role: string, source: string) => `GRANT ${SOURCE_PRIVILEGES.join(", ")} ON ${grantName(source)}.* TO ${account(role)};`,
+  grantShowRoutine: (role: string) => `GRANT SHOW_ROUTINE ON *.* TO ${account(role)};`,
   grantCopies: (role: string, pattern: string) => `GRANT ${COPY_PRIVILEGES.join(", ")} ON ${pattern}.* TO ${account(role)};`,
 };
 
@@ -549,6 +571,8 @@ export function mySetupPlan(s: MySetupState, req: SetupRequest): SetupStep[] {
     steps.push(!fresh && SOURCE_PRIVILEGES.every((p) => src.has(p)) ? { status: "unchanged", text: `unchanged read rights of ${role} on ${source}` } : { status: "granted", text: `granted ${SOURCE_PRIVILEGES.join(", ")} on ${source} to ${role}`, sql: setupSql.grantSource(role, source) });
     const cp = rightsOn(s, grantee, pattern.slice(1, -1));
     steps.push(!fresh && COPY_PRIVILEGES.every((p) => cp.has(p)) ? { status: "unchanged", text: `unchanged rights of ${role} on the copies (${pattern.slice(1, -1)})` } : { status: "granted", text: `granted the copies' rights on ${pattern.slice(1, -1)} to ${role}`, sql: setupSql.grantCopies(role, pattern) });
+    const sr = s.grants.some((g) => g.grantee === grantee && g.level === "global" && g.privilege === "SHOW_ROUTINE");
+    steps.push(!fresh && sr ? { status: "unchanged", text: `unchanged SHOW_ROUTINE of ${role}` } : { status: "granted", text: `granted SHOW_ROUTINE to ${role} (read routine definitions, for mysqldump --routines)`, sql: setupSql.grantShowRoutine(role) });
   };
   if (s.accounts.length === 0) {
     steps.push({ status: "created", text: `created user ${role}@'%' (with its wts user marker)`, sql: setupSql.createUser(role, req.password) });
@@ -605,6 +629,8 @@ export function myPrintSql(req: Omit<SetupRequest, "password">): string[] {
     setupSql.grantSource(role, source),
     "-- when it lacks one of the rights on the copies:",
     setupSql.grantCopies(role, copyPattern(req.nameTemplate, source)),
+    "-- when it cannot read routine definitions yet:",
+    setupSql.grantShowRoutine(role),
     `-- then, as ${role} (the same probe create runs); it must say "cannot drop":`,
     sql.probe(source),
   ];

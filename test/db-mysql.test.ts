@@ -18,7 +18,7 @@ import type { Conn, SetupRequest } from "../src/db/dialect.js";
 import { dockerSources, dockerTarget } from "../src/db/docker.js";
 import { formatMarker, roleMarker } from "../src/db/guards.js";
 import {
-  COPY_PRIVILEGES, DOCKER_WRAPPER, SOURCE_PRIVILEGES, clientVersion, copyPattern, definerStripper, grantMatches, literal, myPrintSql,
+  COPY_PRIVILEGES, DOCKER_WRAPPER, countGap, SOURCE_PRIVILEGES, clientVersion, copyPattern, definerStripper, grantMatches, literal, myPrintSql,
   mySetupPlan, mySetupState, mySetupWarnings, mysql, optionFile, probeVerdict, setupSql, snapshotCalls, sql, textString, toolCall, withOptionFile,
 } from "../src/db/mysql.js";
 import { commandLine, toolEnv } from "../src/db/run-tool.js";
@@ -157,6 +157,7 @@ const WTS_APP: [string, string, string][] = [...SOURCE_PRIVILEGES.map((p) => ["s
 
 test("G1 probe: the user setup makes passes; every stronger grant is a reason (deny by default)", () => {
   assert.equal(probeVerdict(probeRows("wts_app", WTS_APP), "wts_app", "app"), null);
+  assert.equal(probeVerdict(probeRows("wts_app", [...WTS_APP, ["global", "*", "SHOW_ROUTINE"]]), "wts_app", "app"), null, "SHOW_ROUTINE only reads definitions");
   const cases: [[string, string, string, boolean?][], RegExp][] = [
     [[["global", "*", "DROP"]], /global privileges \(DROP\)/],
     [[["global", "*", "SUPER"]], /global privileges \(SUPER\)/],
@@ -239,6 +240,13 @@ test("tools: client versions; MariaDB and pre-8 clients are not accepted", () =>
   assert.equal(mysql.withDatabase("Server=localhost;Port=3306;Database=app;User ID=wts_app;Password=x", "app_feat"), "Server=localhost;Port=3306;Database=app_feat;User ID=wts_app;Password=x");
 });
 
+test("snapshot: a copy with fewer objects than the source is a failure (mysqldump skips what it may not see)", () => {
+  assert.equal(countGap(["2", "1", "1", "2", "1"], ["2", "1", "1", "2", "1"]), null);
+  assert.equal(countGap(["2", "1", "1", "2", "1"], ["2", "1", "1", "0", "1"]), "routines 0 of 2");
+  assert.equal(countGap(["2", "1"], ["2", "1", "1", "0", "1"]), "the object counts could not be read");
+  assert.match(sql.counts("app_feat"), /TABLE_NAME <> _utf8mb4 X'5F7774735F6F776E6572'/, "the marker table is not counted");
+});
+
 // ---- setup (8b4, G8, decision 7n) -----------------------------------------------------------------
 
 const REQ: SetupRequest = { role: "wts_app", password: "generated-Pw_1", source: "app", fromUser: "app", fromEnv: "DEV_DB_URL", nameTemplate: "app_{worktree}" };
@@ -259,7 +267,7 @@ const marked = (role = "wts_app") => JSON.stringify({ comment: roleMarker(role) 
 const granted = (on: string, privs: readonly string[]) => privs.map((p) => ["schema", hex("'wts_app'@'%'"), hex(on), hex(p), "NO"]);
 
 test("setup G8 (static): only CREATE USER, ALTER USER and GRANT; the source gets only the read set; no DROP, REVOKE, ALTER DATABASE or OWNER", () => {
-  const all = [setupSql.createUser("wts_app", "pw"), setupSql.alignPassword("wts_app", "pw"), setupSql.grantSource("wts_app", "app"), setupSql.grantCopies("wts_app", copyPattern("app_{worktree}", "app"))];
+  const all = [setupSql.createUser("wts_app", "pw"), setupSql.alignPassword("wts_app", "pw"), setupSql.grantSource("wts_app", "app"), setupSql.grantShowRoutine("wts_app"), setupSql.grantCopies("wts_app", copyPattern("app_{worktree}", "app"))];
   for (const s of all) {
     assert.match(s, /^(CREATE USER|ALTER USER|GRANT) /);
     assert.doesNotMatch(s, /\b(REVOKE|OWNER|ALTER DATABASE|DROP (DATABASE|TABLE|USER|SCHEMA|TRIGGER|EVENT))\b/i);
@@ -279,12 +287,12 @@ test("wts never sends trigger or event DDL to the source (static: every statemen
 
 test("setup plan: a new user is created with its marker and granted; a second run with everything in place is all unchanged", () => {
   const fresh = mySetupPlan(state(), REQ);
-  assert.deepEqual(fresh.map((s) => s.status), ["created", "granted", "granted"]);
+  assert.deepEqual(fresh.map((s) => s.status), ["created", "granted", "granted", "granted"]);
   assert.equal(fresh[0].sql, setupSql.createUser("wts_app", REQ.password));
-  const again = mySetupPlan(state({ accounts: [["%", marked()]], loginOk: true, grants: [...granted("app", SOURCE_PRIVILEGES), ...granted("app\\_%", COPY_PRIVILEGES)] }), REQ);
-  assert.deepEqual(again.map((s) => s.status), ["unchanged", "unchanged", "unchanged"]);
+  const again = mySetupPlan(state({ accounts: [["%", marked()]], loginOk: true, grants: [...granted("app", SOURCE_PRIVILEGES), ...granted("app\\_%", COPY_PRIVILEGES), ["global", hex("'wts_app'@'%'"), hex("SHOW_ROUTINE"), "NO"]] }), REQ);
+  assert.deepEqual(again.map((s) => s.status), ["unchanged", "unchanged", "unchanged", "unchanged"]);
   const partial = mySetupPlan(state({ accounts: [["%", marked()]], loginOk: false, grants: granted("app", ["SELECT"]) }), REQ);
-  assert.deepEqual(partial.map((s) => [s.status, s.sql?.split(" ").slice(0, 2).join(" ")]), [["aligned", "ALTER USER"], ["granted", "GRANT SELECT,"], ["granted", "GRANT SELECT,"]]);
+  assert.deepEqual(partial.map((s) => [s.status, s.sql?.split(" ").slice(0, 2).join(" ")]), [["aligned", "ALTER USER"], ["granted", "GRANT SELECT,"], ["granted", "GRANT SELECT,"], ["granted", "GRANT SHOW_ROUTINE"]]);
 });
 
 test("setup 7n: an existing user without the marker, with another account, or with the marker of another name is refused before any statement", () => {

@@ -19,7 +19,7 @@ import { after, before, test } from "node:test";
 import type { Conn } from "../src/db/dialect.js";
 import { dockerTarget } from "../src/db/docker.js";
 import { formatMarker, markerRefusal } from "../src/db/guards.js";
-import { literal, mysql, toolCall, withOptionFile } from "../src/db/mysql.js";
+import { literal, mysql, parseProbe, sql, toolCall, withOptionFile } from "../src/db/mysql.js";
 import { tools, type ToolCall } from "../src/db/run-tool.js";
 import { PAYLOADS } from "./fixtures/pg-payloads.js";
 
@@ -29,7 +29,7 @@ const skip = !live && "needs a mysql server (CI db-mysql job: WTS_TEST_MY_LIVE=1
 const PAYLOADS_MY = [...PAYLOADS, '"; SELECT 4242; --', "`; SELECT 4242; --", "\\\\'\"`"];
 const MODES = ["", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"];
 const CHARSETS = ["utf8mb4", "gbk", "big5", "sjis"];
-const PROBE_USERS = ["wts_live_all", "wts_live_pattern", "wts_live_role"];
+const PROBE_USERS = ["wts_live_all", "wts_live_pattern", "wts_live_role", "wts_live_dyn"];
 const ISO = "wts_live_iso";
 
 function conn(name: string, opts: { docker?: boolean; password?: string | null; user?: string } = {}): Conn {
@@ -152,6 +152,7 @@ test("G1 probe against real grants: wts_app passes; root, ALL on the source, a c
       `CREATE USER 'wts_live_all'@'%' IDENTIFIED BY '${pw}'; GRANT SELECT ON app.* TO 'wts_live_all'@'%'; GRANT DROP ON app.* TO 'wts_live_all'@'%';`,
       `CREATE USER 'wts_live_pattern'@'%' IDENTIFIED BY '${pw}'; GRANT ALL ON \`a%\`.* TO 'wts_live_pattern'@'%';`,
       `CREATE ROLE 'wts_live_r'; GRANT SELECT ON app.* TO 'wts_live_r'; CREATE USER 'wts_live_role'@'%' IDENTIFIED BY '${pw}' DEFAULT ROLE 'wts_live_r';`,
+      `CREATE USER 'wts_live_dyn'@'%' IDENTIFIED BY '${pw}'; GRANT SELECT ON app.* TO 'wts_live_dyn'@'%'; GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'wts_live_dyn'@'%';`,
       `CREATE DATABASE ${ISO}; CREATE TABLE ${ISO}.t (x INT);`,
     ].join("\n"),
   );
@@ -159,6 +160,11 @@ test("G1 probe against real grants: wts_app passes; root, ALL on the source, a c
   assert.match((await mysql.canDropSource(as("wts_live_all"), "app")) ?? "", /DROP on app/);
   assert.match((await mysql.canDropSource(as("wts_live_pattern"), "app")) ?? "", /on app \(schema a%\)/);
   assert.match((await mysql.canDropSource(as("wts_live_role", true), "app")) ?? "", /has a role/);
+  // Dynamic privileges are in the user's own answer too, so deny by default covers them.
+  assert.match((await mysql.canDropSource(as("wts_live_dyn"), "app")) ?? "", /global privileges \(SYSTEM_VARIABLES_ADMIN\)/);
+  const own = parseProbe((await q(conn("WTS_DB_URL"), sql.probe("app"))).trim().split("
+").map((l) => l.split("	")));
+  assert.ok(own.grants.some((g) => g.level === "global" && g.privilege === "SHOW_ROUTINE"), "wts_app sees its own SHOW_ROUTINE");
   // The probe's inference holds on the server: the pattern really covers app.
   await q(as("wts_live_pattern"), "CREATE TABLE app.wts_live_pwn (x INT); DROP TABLE app.wts_live_pwn;");
   // The password went through the option file with # ; space $ = in it (host and docker).
