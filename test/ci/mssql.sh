@@ -167,6 +167,7 @@ SELECT CONCAT('sign with the certificate (as sa): ', COALESCE(CONVERT(varchar(20
 SELECT CONCAT('execute grants: ', STRING_AGG(CONCAT(OBJECT_NAME(p.major_id), ':', u.name) COLLATE DATABASE_DEFAULT, ',') WITHIN GROUP (ORDER BY OBJECT_NAME(p.major_id))) FROM sys.database_permissions p JOIN sys.database_principals u ON u.principal_id = p.grantee_principal_id WHERE p.major_id IN (OBJECT_ID(N'dbo.wts_clone_v1'), OBJECT_ID(N'dbo.wts_drop_v1'));" | tee "$TMP/procs.txt"
 grep -qx "signed: clone=1 drop=1 key=NA" "$TMP/procs.txt" || fail "both procedures are signed and the private key is removed"
 grep -Eqx "signer: CERTIFICATE_MAPPED_LOGIN rights=(CONNECT SQL,)?CONTROL SERVER roles=0" "$TMP/procs.txt" || fail "the signer is a certificate login with only CONTROL SERVER"
+[ "$(asa master <<<"SELECT CONCAT('owner login: disabled=', is_disabled, ' roles=', (SELECT COUNT(*) FROM sys.server_role_members m WHERE m.member_principal_id = s.principal_id), ' rights=', (SELECT STRING_AGG(p.permission_name COLLATE DATABASE_DEFAULT, ',') FROM sys.server_permissions p WHERE p.grantee_principal_id = s.principal_id)) FROM sys.server_principals s WHERE name = N'wts_clone_v1_owner';")" = "owner login: disabled=1 roles=0 rights=CONNECT SQL" ] || fail "the copies' owner login is disabled, in no role, with only CONNECT SQL"
 grep -qx "sign with the certificate (as sa): NULL" "$TMP/procs.txt" || fail "nothing can be signed with the certificate, not even by sa"
 grep -qx "execute grants: wts_clone_v1:wts_app,wts_drop_v1:wts_app" "$TMP/procs.txt" || fail "EXECUTE on both, to wts_app only"
 ok "signed, no private key, signer holds only CONTROL SERVER; EXECUTE only for wts_app"
@@ -189,14 +190,14 @@ grep -qx "file: ROWS /var/opt/mssql/data/$COPY.mdf" "$TMP/files.txt" && grep -qx
 ! docker exec "$C" sh -c 'ls /var/opt/mssql/data/' | grep -q 'wts-clone' || fail "the backup file was left in the container"
 ok "COPY_ONLY backup, MOVE to the copy's own files, backup file deleted"
 
-step "who owns the copy (7p): the source's owner (sys.databases and dbo); wts_app is a user with read, write and DDL, never dbo, db_owner or BACKUP"
+step "who owns the copy (7p, review B3): the disabled login wts_clone_v1_owner (sys.databases and dbo), never the source's owner; wts_app is a user with read, write and DDL, never dbo, db_owner or BACKUP"
 asa master <<<"SELECT CONCAT('sys.databases owner: ', SUSER_SNAME(owner_sid)) FROM sys.databases WHERE name = N'$COPY';
 SELECT CONCAT('dbo in the copy maps to: ', COALESCE(SUSER_SNAME(sid), '(no login)')) FROM [$COPY].sys.database_principals WHERE name = N'dbo';
 SELECT CONCAT('roles of wts_app in the copy: ', STRING_AGG(r.name COLLATE DATABASE_DEFAULT, ',') WITHIN GROUP (ORDER BY r.name)) FROM [$COPY].sys.database_role_members m JOIN [$COPY].sys.database_principals u ON u.principal_id = m.member_principal_id JOIN [$COPY].sys.database_principals r ON r.principal_id = m.role_principal_id WHERE u.name = N'wts_app';
 SELECT CONCAT('dbo in the source maps to: ', SUSER_SNAME(sid)) FROM app.sys.database_principals WHERE name = N'dbo';" | tee "$TMP/owner.txt"
 ms sql WTS_MS_DB_URL "$COPY" <<<"SELECT 'as wts_app in the copy: user=' + USER_NAME() + ' db_owner=' + CAST(IS_MEMBER('db_owner') AS varchar(2)) + ' control=' + CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL') AS varchar(2)) + ' backup=' + CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'BACKUP DATABASE') AS varchar(2)) + ' impersonate dbo=' + CAST(HAS_PERMS_BY_NAME('dbo', 'USER', 'IMPERSONATE') AS varchar(2));" | tee -a "$TMP/owner.txt"
-grep -qx "sys.databases owner: app" "$TMP/owner.txt" || fail "sys.databases names the source's owner"
-grep -qx "dbo in the copy maps to: app" "$TMP/owner.txt" || fail "dbo of the copy is the source's owner"
+grep -qx "sys.databases owner: wts_clone_v1_owner" "$TMP/owner.txt" || fail "sys.databases names the copies' owner login"
+grep -qx "dbo in the copy maps to: wts_clone_v1_owner" "$TMP/owner.txt" || fail "dbo of the copy is the copies' owner login, not the source's owner (B3)"
 grep -qx "roles of wts_app in the copy: db_datareader,db_datawriter,db_ddladmin" "$TMP/owner.txt" || fail "wts_app's roles in the copy"
 grep -qx "dbo in the source maps to: app" "$TMP/owner.txt" || fail "the source's dbo is still login app"
 grep -q "user=wts_app db_owner=0 control=0 backup=0 impersonate dbo=0" "$TMP/owner.txt" || fail "wts_app is not dbo, db_owner, and cannot BACKUP its copy"
@@ -237,6 +238,8 @@ VICTIMS="/var/opt/mssql/data/ci-msdb.bak /var/opt/mssql/data/ci_victim.mdf /var/
 docker exec "$C" sha256sum $VICTIMS | tee "$TMP/victims.before"
 as_app() { ms sql WTS_MS_DB_URL "$1"; } # T-SQL on stdin, as wts_app, in database $1
 DENIED="permission|not able to access|does not exist|Cannot|cannot|not have|denied"
+clone() { as_app master <<<"EXEC [master].[dbo].[wts_clone_v1] @source = N'$1', @copy = N'$2', @marker = N'ci-m';"; }
+drop() { as_app master <<<"EXEC [master].[dbo].[wts_drop_v1] @db = N'$1', @marker = N'$2', @force = 0;"; }
 expect_fail "B1: CREATE DATABASE ... FOR ATTACH of an offline database's file" "$DENIED" as_app master <<<"CREATE DATABASE [ci_attach] ON (FILENAME = N'/var/opt/mssql/data/ci_orphan.mdf') FOR ATTACH;"
 expect_fail "B1: RESTORE of a backup listed in msdb (made by sa)" "$DENIED" as_app master <<<"RESTORE DATABASE [ci_stolen] FROM DISK = N'/var/opt/mssql/data/ci-msdb.bak' WITH MOVE N'app' TO N'/var/opt/mssql/data/ci_stolen.mdf', MOVE N'app_log' TO N'/var/opt/mssql/data/ci_stolen.ldf';"
 expect_fail "B1: plain CREATE DATABASE" "$DENIED" as_app master <<<"CREATE DATABASE [ci_new];"
@@ -259,13 +262,35 @@ echo "wts_app changes its own recorded source: $SRCX_RESULT"
 asa master <<<"SELECT CONCAT('recorded source: ', CAST(e.value AS nvarchar(200))) FROM sys.extended_properties e WHERE e.class = 1 AND e.major_id = OBJECT_ID(N'dbo.wts_clone_v1') AND e.minor_id = 0 AND e.name = N'wts_source:' + CONVERT(nvarchar(200), SUSER_SID(N'wts_app'), 1);" | tee "$TMP/src2.txt"
 grep -qx "recorded source: app" "$TMP/src2.txt" || SRCX_RESULT="$SRCX_RESULT; the recorded source is now $(cat "$TMP/src2.txt")"
 
+step "review B3: cross-database ownership chaining. With the old ownership (the source's owner as the copy's dbo) a procedure wts_app writes in its copy changes the source; with wts_clone_v1_owner it cannot; with chaining on, clone and setup refuse"
+as_app "$COPY" <<<"EXEC (N'CREATE PROCEDURE dbo.ci_chain AS UPDATE app.dbo.items SET name = N''hacked'' WHERE id = 1;');"
+asa master <<<"EXEC sys.sp_configure N'cross db ownership chaining', 1; RECONFIGURE;"
+asa app <<<"GRANT CONNECT TO [guest];"
+row1() { asa app <<<"SELECT name FROM dbo.items WHERE id = 1;"; }
+# The old code's ownership, set by sa for this demonstration only.
+asa master <<<"ALTER AUTHORIZATION ON DATABASE::[$COPY] TO [app];"
+as_app "$COPY" <<<"EXEC dbo.ci_chain;" || fail "B3 demonstration: the chained update did not run under the old ownership"
+[ "$(row1)" = "hacked" ] || fail "B3 demonstration: the source row did not change under the old ownership"
+echo "old ownership (source's owner as the copy's dbo), chaining on: the source row became: $(row1)"
+asa app <<<"UPDATE dbo.items SET name = N'item 1' WHERE id = 1;"
+asa master <<<"ALTER AUTHORIZATION ON DATABASE::[$COPY] TO [wts_clone_v1_owner];"
+expect_fail "B3: the same procedure with wts_clone_v1_owner as the copy's dbo, chaining on" "$DENIED" as_app "$COPY" <<<"EXEC dbo.ci_chain;"
+[ "$(row1)" = "item 1" ] || fail "B3: the source row changed"
+expect_fail "B3: clone with the server option on" "refused: cross-database ownership chaining is on" clone app ci_chain_copy
+expect_fail "B3: wts db setup with the server option on" "cross-database ownership chaining is on .*turn it off" bash -c 'cd "$1" && node "$2" db setup --superuser-env WTS_CI_MS_SUPERUSER --no-save-env' _ "$FIX" "$WTS_CLI"
+asa master <<<"EXEC sys.sp_configure N'cross db ownership chaining', 0; RECONFIGURE; ALTER DATABASE [app] SET DB_CHAINING ON;"
+expect_fail "B3: clone with DB_CHAINING on the source" "refused: cross-database ownership chaining is on" clone app ci_chain_copy
+asa master <<<"ALTER DATABASE [app] SET DB_CHAINING OFF;"
+asa app <<<"REVOKE CONNECT FROM [guest];"
+asa "$COPY" <<<"DROP PROCEDURE dbo.ci_chain;"
+[ "$(asa master <<<"SELECT CONCAT(CAST(value_in_use AS int), '|', (SELECT is_db_chaining_on FROM sys.databases WHERE name = N'app'), '|', (SELECT COUNT(*) FROM sys.databases WHERE name = N'ci_chain_copy')) FROM sys.configurations WHERE name = N'cross db ownership chaining';")" = "0|0|0" ] || fail "chaining left on, or a copy was made"
+ok "B3: reproduced with the old ownership, closed by the owner login and by the refusals; chaining off again"
+
 step "the procedures refuse: another source, a system database, a taken or odd name, a source or foreign database to drop"
 asa master <<SQL
 RESTORE DATABASE [ci_other] FROM DISK = N'/var/opt/mssql/data/ci-msdb.bak' WITH MOVE N'app' TO N'/var/opt/mssql/data/ci_other.mdf', MOVE N'app_log' TO N'/var/opt/mssql/data/ci_other.ldf', RECOVERY;
 SQL
 asa ci_other <<<"EXEC sys.sp_addextendedproperty @name = N'wts_owner', @value = N'ci-m'; EXEC sys.sp_addextendedproperty @name = N'wts_clone', @value = N'wts-clone:v1:0x01:app';"
-clone() { as_app master <<<"EXEC [master].[dbo].[wts_clone_v1] @source = N'$1', @copy = N'$2', @marker = N'ci-m';"; }
-drop() { as_app master <<<"EXEC [master].[dbo].[wts_drop_v1] @db = N'$1', @marker = N'$2', @force = 0;"; }
 expect_fail "clone msdb" "refused: not the source wts db setup recorded for this login" clone msdb ci_x
 expect_fail "clone ci_other (not the recorded source)" "refused: not the source wts db setup recorded for this login" clone ci_other ci_x
 expect_fail "clone into a taken name (the offline ci_victim)" "refused: the copy name is taken" clone app ci_victim
@@ -290,7 +315,7 @@ docker exec "$C" sha256sum $VICTIMS | tee "$TMP/victims.after"
 diff "$TMP/victims.before" "$TMP/victims.after" || fail "a file another database owns was overwritten"
 ! docker exec "$C" sh -c 'ls /var/opt/mssql/data/' | grep -Eq 'wts-clone|ci_stolen|ci_attach|ci_x' || fail "a refused attempt left a file"
 asa master <<<"SELECT CONCAT_WS('|', name COLLATE DATABASE_DEFAULT, SUSER_SNAME(owner_sid) COLLATE DATABASE_DEFAULT, state_desc COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name IN (N'app', N'ci_other', N'ci_victim', N'$COPY') OR name LIKE N'ci[_]%' ORDER BY name;" | tee "$TMP/others.txt"
-grep -qx "app|app|ONLINE" "$TMP/others.txt" && grep -qx "ci_other|sa|ONLINE" "$TMP/others.txt" && grep -qx "ci_victim|sa|OFFLINE" "$TMP/others.txt" && grep -qx "$COPY|app|ONLINE" "$TMP/others.txt" || fail "a database changed"
+grep -qx "app|app|ONLINE" "$TMP/others.txt" && grep -qx "ci_other|sa|ONLINE" "$TMP/others.txt" && grep -qx "ci_victim|sa|OFFLINE" "$TMP/others.txt" && grep -qx "$COPY|wts_clone_v1_owner|ONLINE" "$TMP/others.txt" || fail "a database changed"
 [ "$(wc -l <"$TMP/others.txt")" = "4" ] || fail "a refused attempt created a database"
 asa master <<<"DROP DATABASE [ci_other]; ALTER DATABASE [ci_victim] SET ONLINE; DROP DATABASE [ci_victim];"
 docker exec "$C" rm -f /var/opt/mssql/data/ci-msdb.bak /var/opt/mssql/data/ci_orphan.mdf /var/opt/mssql/data/ci_orphan_log.ldf

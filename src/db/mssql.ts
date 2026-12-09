@@ -39,6 +39,9 @@ const MARKER_NAME = "wts_owner";
 const CLONE_NAME = "wts_clone";
 const ROLE_MARKER_NAME = "wts_role";
 const SOURCE_NAME = "wts_source";
+/** T-SQL: 1 when cross-database ownership chaining is on for the server or for database `db` (review B3). */
+const chainingOn = (db: string) =>
+  `CASE WHEN EXISTS (SELECT 1 FROM sys.configurations c WHERE c.name = N'cross db ownership chaining' AND CAST(c.value_in_use AS int) = 1) OR EXISTS (SELECT 1 FROM sys.databases d WHERE d.name = ${db} AND d.is_db_chaining_on = 1) THEN 1 ELSE 0 END`;
 /** The recorded source's property name on wts_clone_v1 for the login whose SID is `sid` (T-SQL). */
 const sourceKey = (sid: string) => `N'${SOURCE_NAME}:' + CONVERT(nvarchar(200), ${sid}, 1)`;
 /** Decision 7p: the two procedures in master, the certificate that signs both, and the login made from it. */
@@ -46,6 +49,8 @@ export const CLONE = "wts_clone_v1";
 export const DROP = "wts_drop_v1";
 export const CERT = "wts_clone_v1";
 export const SIGNER = "wts_clone_v1_signer";
+/** The disabled login that owns every copy (review B3): never the source's owner, so no ownership chain reaches the source. */
+export const OWNER = "wts_clone_v1_owner";
 
 /** A bracketed name. Only database-name characters (isDatabaseName) are accepted, so there is no ] to escape. */
 export function ident(name: string): string {
@@ -115,6 +120,7 @@ export const sql = {
         list("p.permission_name", "FROM sys.fn_my_permissions(NULL, N'SERVER') p"),
         n("(SELECT COUNT(*) FROM sys.server_permissions p WHERE p.class = 101 AND p.state IN (N'G', N'W') AND p.grantee_principal_id IN (SELECT t.principal_id FROM sys.login_token t))"),
         `COALESCE((SELECT SUSER_SNAME(d.owner_sid) FROM sys.databases d WHERE d.name = ${literal(source)}), N'')`,
+        n(chainingOn(literal(source))),
       )};`,
       `IF HAS_DBACCESS(${literal(source)}) = 1 EXEC (${literal(
         `USE ${ident(source)}; ${row(
@@ -150,16 +156,22 @@ export function rows(out: string): string[][] {
  * only for an answer that says so in full; a row of another shape, a session that is not `user`
  * (13d review B7), or any right outside the allowed sets is a reason.
  */
+/** Review B3: with ownership chaining on, a procedure in a copy could reach the source without a permission check. */
+export function chainingReason(source: string): string {
+  return `cross-database ownership chaining is on (the server option 'cross db ownership chaining', or DB_CHAINING on ${source}), so a procedure in a copy could change ${source} (README 7p, review B3); turn it off`;
+}
+
 export function probeVerdict(out: string, user: string, source: string): string | null {
   const r = rows(out);
   const unreadable = `the G1 probe gave an answer wts cannot read (${out.trim().slice(0, 80)})`;
-  if (r.length !== 2 || r[0].length !== 6 || r[1].length !== 5 || !/^\d+$/.test(r[0][4]) || !/^[01]$/.test(r[1][0]) || !/^\d+$/.test(r[1][4])) return unreadable;
-  const [session, login, srvTokens, srvPerms, loginGrants, owner] = r[0];
+  if (r.length !== 2 || r[0].length !== 7 || r[1].length !== 5 || !/^\d+$/.test(r[0][4]) || !/^[01]$/.test(r[0][6]) || !/^[01]$/.test(r[1][0]) || !/^\d+$/.test(r[1][4])) return unreadable;
+  const [session, login, srvTokens, srvPerms, loginGrants, owner, chaining] = r[0];
   const [access, dbUser, dbTokens, dbPerms, userGrants] = r[1];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   if (!same(session, user) || !same(login, user)) return `the session runs as ${login} (logged in as ${session}), not as ${user}`;
   if (owner === "") return `source database ${source} not found on the server (or the probe could not read it)`;
   if (same(owner, user)) return `${user} owns ${source}`;
+  if (chaining === "1") return chainingReason(source); // guard:G1.B3
   const items = (s: string) => (s === "" ? [] : s.split(","));
   for (const t of items(srvTokens)) if (!same(t, `SQL LOGIN:${user}`) && t !== "SERVER ROLE:public") return `${user} is a member of server role ${t.replace(/^[^:]*:/, "")}`;
   for (const p of items(srvPerms)) if (!ALLOWED_SERVER.includes(p)) return `${user} has the server right ${p}`;
@@ -356,8 +368,9 @@ const RECORDED_SOURCE = `SELECT @rec = CAST(e.value AS nvarchar(256)) FROM sys.e
  * REFERENCES, VIEW DEFINITION (never dbo or db_owner, which could BACKUP the copy to any path). The roles
  * and grants run as the copy's dbo (EXECUTE AS USER, then REVERT): adding a member to a fixed role
  * needs db_owner, which CONTROL SERVER does not give (verified in CI: Msg 15151).
- * The copy keeps the source's owner (in sys.databases as well as dbo; RESTORE would name the caller), and
- * a caller that owns the source or is dbo there is refused before anything is copied. Last, it returns the path of its backup file, also before rethrowing a failed BACKUP or RESTORE, and
+ * The copy is owned by the disabled login wts_clone_v1_owner, never the source's owner, so no ownership
+ * chain reaches the source even if chaining is turned on later; with chaining on it refuses (review B3).
+ * A caller that owns the source or is dbo there is refused before anything is copied. Last, it returns the path of its backup file, also before rethrowing a failed BACKUP or RESTORE, and
  * returns the file's path, so wts can remove it when that did not work.
  */
 export const CLONE_PROC = [
@@ -370,7 +383,9 @@ export const CLONE_PROC = [
   RECORDED_SOURCE,
   `IF @rec IS NULL OR @rec ${BIN} <> @source ${BIN} ${refusal(CLONE, "not the source wts db setup recorded for this login")}`,
   `IF NOT EXISTS (SELECT 1 FROM sys.databases d WHERE d.name = @source AND d.database_id > 4 AND d.name NOT IN ${SYSTEM} AND d.state = 0 AND d.source_database_id IS NULL) ${refusal(CLONE, "the source is not an online user database")}`,
+  `IF ${chainingOn("@source")} = 1 ${refusal(CLONE, "cross-database ownership chaining is on (the server option or the source's DB_CHAINING), so a copy could reach the source; turn it off")}`,
   `SELECT @owner = SUSER_SNAME(d.owner_sid) FROM sys.databases d WHERE d.name = @source; IF @owner IS NULL ${refusal(CLONE, "the owner of the source is not a login")}`,
+  `IF SUSER_ID(N'${OWNER}') IS NULL OR @owner = N'${OWNER}' ${refusal(CLONE, "the copies' owner login is missing or owns the source")}`,
   "SET @q = N'SELECT @u = name FROM ' + QUOTENAME(@source) + N'.sys.database_principals WHERE sid = @s'; EXEC sys.sp_executesql @q, N'@u sysname OUTPUT, @s varbinary(85)', @u = @u OUTPUT, @s = @sid;",
   `IF @u = N'dbo' OR @owner = @caller ${refusal(CLONE, "the caller owns the source")}`,
   `IF DB_ID(@copy) IS NOT NULL OR @copy IN ${SYSTEM} OR @copy = @source ${refusal(CLONE, "the copy name is taken")}`,
@@ -385,7 +400,7 @@ export const CLONE_PROC = [
   "BACKUP DATABASE @source TO DISK = @bak WITH COPY_ONLY, INIT, FORMAT;",
   "SET @q = N'RESTORE DATABASE ' + QUOTENAME(@copy) + N' FROM DISK = N' + @t + REPLACE(@bak, @t, @t + @t) + @t + N' WITH ' + @moves + N', RECOVERY;'; EXEC (@q);",
   "END TRY BEGIN CATCH SELECT N'wts|' + @bak + N'|0|.'; THROW; END CATCH;",
-  "SET @q = N'ALTER AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO ' + QUOTENAME(@owner) + N';'; EXEC (@q);",
+  `SET @q = N'ALTER AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO [${OWNER}];'; EXEC (@q);`,
   `SET @clone = N'wts-clone:v1:' + CONVERT(nvarchar(200), @sid, 1) + N':' + @source;`,
   `SET @q = N'USE ' + QUOTENAME(@copy) + N'; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${MARKER_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${MARKER_NAME}''; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${CLONE_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${CLONE_NAME}''; EXEC sys.sp_addextendedproperty @name = N''${CLONE_NAME}'', @value = @c; EXEC sys.sp_addextendedproperty @name = N''${MARKER_NAME}'', @value = @m;'; EXEC sys.sp_executesql @q, N'@m nvarchar(4000), @c nvarchar(400)', @m = @marker, @c = @clone;`,
   "SET @q = N'USE ' + QUOTENAME(@copy) + N'; ' + CASE WHEN @u IS NULL THEN N'' ELSE N'DROP USER ' + QUOTENAME(@u) + N'; ' END + N'CREATE USER ' + QUOTENAME(@caller) + N' FOR LOGIN ' + QUOTENAME(@caller) + N' WITH DEFAULT_SCHEMA = [dbo]; EXECUTE AS USER = N''dbo''; ALTER ROLE [db_datareader] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_datawriter] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_ddladmin] ADD MEMBER ' + QUOTENAME(@caller) + N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' + QUOTENAME(@caller) + N'; REVERT;'; EXEC (@q);",
@@ -430,7 +445,7 @@ export const setupSql = {
   /** Source: owner|from login is sysadmin; then, in the source, the roles of the from login's user. */
   facts: (source: string, fromUser: string) =>
     [
-      `${row("COALESCE(SUSER_SNAME(d.owner_sid), N'')", n(`COALESCE(IS_SRVROLEMEMBER(N'sysadmin', ${literal(fromUser)}), 0)`))} FROM sys.databases d WHERE d.name = ${literal(source)};`,
+      `${row("COALESCE(SUSER_SNAME(d.owner_sid), N'')", n(`COALESCE(IS_SRVROLEMEMBER(N'sysadmin', ${literal(fromUser)}), 0)`), n(chainingOn(literal(source))))} FROM sys.databases d WHERE d.name = ${literal(source)};`,
       `USE ${ident(source)};`,
       `${row(list("r.name", `FROM sys.database_role_members m JOIN sys.database_principals u ON u.principal_id = m.member_principal_id JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE u.sid = SUSER_SID(${literal(fromUser)})`))};`,
     ].join("\n"),
@@ -458,7 +473,8 @@ export const setupSql = {
    * The procedures' state (7p), run in master: for wts_clone_v1 then wts_drop_v1, exists|SHA-256 of
    * its text|signed by the certificate; then the certificate's private key (NA = removed, "" = no
    * certificate)|the signer's type when made from that certificate|logins named like the signer|the
-   * signer's server rights|its server roles|EXECUTE on each procedure granted to the role's user.
+   * signer's server rights|its server roles|EXECUTE on each procedure granted to the role's user|the
+   * copies' owner login: is_disabled ("" = missing)|its server roles and rights other than CONNECT SQL.
    */
   procs: (role: string) => {
     const id = (p: string) => `OBJECT_ID(N'dbo.${p}', N'P')`;
@@ -479,6 +495,8 @@ export const setupSql = {
       list("r.name", `FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals s ON s.principal_id = m.member_principal_id WHERE s.name = N'${SIGNER}'`),
       granted(CLONE),
       granted(DROP),
+      `COALESCE((SELECT CAST(p.is_disabled AS nvarchar(1)) FROM sys.server_principals p WHERE p.name = N'${OWNER}' AND p.type = N'S'), N'')`,
+      list("x.v", `FROM (SELECT r.name AS v FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals s ON s.principal_id = m.member_principal_id WHERE s.name = N'${OWNER}' UNION ALL SELECT p.permission_name FROM sys.server_permissions p JOIN sys.server_principals s ON s.principal_id = p.grantee_principal_id WHERE s.name = N'${OWNER}' AND p.permission_name <> N'CONNECT SQL') x`),
     )};`;
   },
 
@@ -510,7 +528,7 @@ export const setupSql = {
    * this statement), both procedures, their signatures, the private key removed (nothing else can
    * ever be signed with it), the login made from the certificate (it cannot log in) and its one right.
    */
-  createProcs: (certPassword: string) =>
+  createProcs: (certPassword: string, ownerPassword: string) =>
     [
       "BEGIN TRANSACTION;",
       `CREATE CERTIFICATE [${CERT}] ENCRYPTION BY PASSWORD = ${literal(certPassword)} WITH SUBJECT = N'wts db setup: clone and drop copies (decision 7p)', EXPIRY_DATE = N'99991231';`,
@@ -521,6 +539,8 @@ export const setupSql = {
       `ALTER CERTIFICATE [${CERT}] REMOVE PRIVATE KEY;`,
       `CREATE LOGIN [${SIGNER}] FROM CERTIFICATE [${CERT}];`,
       `GRANT CONTROL SERVER TO [${SIGNER}];`,
+      `CREATE LOGIN [${OWNER}] WITH PASSWORD = ${literal(ownerPassword)}, CHECK_POLICY = ON;`,
+      `ALTER LOGIN [${OWNER}] DISABLE;`,
       "COMMIT TRANSACTION;",
     ].join("\n"),
   grantExecute: (proc: string, role: string) => `GRANT EXECUTE ON OBJECT::[dbo].[${proc}] TO ${ident(role)};`,
@@ -554,12 +574,17 @@ interface MsProcs {
   signers: number;
   signerRights: string[];
   signerRoles: string[];
+  /** The copies' owner login: "1" disabled, "0" enabled, "" missing; and its roles and rights beyond CONNECT SQL. */
+  owner: string;
+  ownerExtra: string[];
 }
 
 interface MsSetupState {
   type: "mssql";
   owner: string;
   fromSysadmin: boolean;
+  /** Cross-database ownership chaining is on for the server or the source (review B3). */
+  chaining: boolean;
   fromRoles: string[];
   login: MsLogin | null;
   /** The user mapped to the login in the source, or "". */
@@ -584,7 +609,7 @@ export function msSetupState(rights: string, facts: string, role: string, procs:
   if (!/^\d+$/.test(major) || Number(major) < MIN_MAJOR) throw new WtsError(`wts db setup: SQL Server ${major} is older than 2019 (15), which wts needs for the server's default backup path`);
   const f = rows(facts);
   if (f.length === 0) throw new WtsError(`wts db setup: source database ${source} not found on the server`);
-  if (f.length !== 2 || f[0].length !== 2 || f[1].length !== 1) throw bad("facts");
+  if (f.length !== 2 || f[0].length !== 3 || f[1].length !== 1) throw bad("facts");
   const g = rows(role);
   let lg: MsLogin | null = null;
   let src: string[];
@@ -597,11 +622,11 @@ export function msSetupState(rights: string, facts: string, role: string, procs:
   else throw bad("login");
   if (src.length !== 1) throw bad("login in the source");
   const p = rows(procs);
-  if (p.length !== 1 || p[0].length !== 13 || !/^\d+$/.test(p[0][8]) || !/^\d+$/.test(p[0][11]) || !/^\d+$/.test(p[0][12])) throw bad("procedures");
+  if (p.length !== 1 || p[0].length !== 15 || !/^\d+$/.test(p[0][8]) || !/^\d+$/.test(p[0][11]) || !/^\d+$/.test(p[0][12])) throw bad("procedures");
   const v = p[0];
   const proc = (i: number, granted: string): MsProc => ({ exists: flag(v[i], "procedures"), hash: v[i + 1], signed: flag(v[i + 2], "procedures"), granted: granted !== "0" });
-  const pr: MsProcs = { clone: proc(0, v[11]), drop: proc(3, v[12]), key: v[6], signerType: v[7], signers: Number(v[8]), signerRights: items(v[9]), signerRoles: items(v[10]) };
-  return { type: "mssql", owner: f[0][0], fromSysadmin: flag(f[0][1], "facts"), fromRoles: items(f[1][0]), login: lg, mapped: src[0], procs: pr };
+  const pr: MsProcs = { clone: proc(0, v[11]), drop: proc(3, v[12]), key: v[6], signerType: v[7], signers: Number(v[8]), signerRights: items(v[9]), signerRoles: items(v[10]), owner: v[13], ownerExtra: items(v[14]) };
+  return { type: "mssql", owner: f[0][0], fromSysadmin: flag(f[0][1], "facts"), chaining: flag(f[0][2], "facts"), fromRoles: items(f[1][0]), login: lg, mapped: src[0], procs: pr };
 }
 
 /** SQL Server 2012+ password hash: 0x0200, a 4-byte salt, SHA-512 of the UTF-16LE password and the salt. */
@@ -620,6 +645,7 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   const steps: SetupStep[] = [];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   const refuse = (why: string) => new WtsError(`wts db setup: login ${role} ${why}; setup never adopts such a login and never revokes anything. Use another login: remove the admin variable (setup then makes wts_${source}) or name another user in it`, 2);
+  if (s.chaining) throw new WtsError(`wts db setup: ${chainingReason(source)}`, 2); // guard:G8.B3
   const procs = procSteps(s.procs, role);
   const record: SetupStep = { status: "aligned", text: `recorded source ${source} for ${role} on master.dbo.${CLONE}`, sql: setupSql.recordSource(role, source) };
   if (s.login === null) {
@@ -653,9 +679,9 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
  */
 function procSteps(a: MsProcs, role: string): SetupStep[] {
   const grants = [CLONE, DROP].map((p, i): SetupStep => ((i === 0 ? a.clone : a.drop).granted ? { status: "unchanged", text: `unchanged EXECUTE on ${p} of ${role}` } : { status: "granted", text: `granted EXECUTE on ${p} to ${role}`, sql: setupSql.grantExecute(p, role) }));
-  if (!a.clone.exists && !a.drop.exists && a.key === "" && a.signers === 0) {
-    const certPassword = `Aa1-${crypto.randomBytes(24).toString("hex")}`;
-    return [{ status: "created", text: `created procedures master.dbo.${CLONE} and ${DROP}, signed by certificate ${CERT} (private key removed) and its login ${SIGNER}`, sql: setupSql.createProcs(certPassword) }, ...grants];
+  if (!a.clone.exists && !a.drop.exists && a.key === "" && a.signers === 0 && a.owner === "") {
+    const pw = () => `Aa1-${crypto.randomBytes(24).toString("hex")}`;
+    return [{ status: "created", text: `created procedures master.dbo.${CLONE} and ${DROP}, signed by certificate ${CERT} (private key removed) and its login ${SIGNER}; the disabled login ${OWNER} that owns the copies`, sql: setupSql.createProcs(pw(), pw()) }, ...grants];
   }
   const check = (p: MsProc, name: string, want: string) => (!p.exists ? `procedure ${name} is missing` : p.hash !== want ? `the text of ${name} differs` : !p.signed ? `${name} is not signed by certificate ${CERT}` : null);
   const why =
@@ -669,9 +695,11 @@ function procSteps(a: MsProcs, role: string): SetupStep[] {
           ? `login ${SIGNER} is in server role ${a.signerRoles.join(", ")}`
           : !a.signerRights.includes("G:CONTROL SERVER") || a.signerRights.some((r) => !SIGNER_RIGHTS.includes(r))
             ? `login ${SIGNER} has the server rights ${a.signerRights.join(", ") || "(none)"}`
-            : null);
-  if (why) throw new WtsError(`wts db setup: the wts procedures in master are not the ones this version of wts creates (${why}), so setup does not change them. A person checks procedures master.dbo.${CLONE} and ${DROP}, certificate ${CERT} and login ${SIGNER} (README decision 7p)`, 2); // guard:G8.7p
-  return [{ status: "unchanged", text: `unchanged procedures master.dbo.${CLONE} and ${DROP} (same text, signed, no private key, ${SIGNER} holds only CONTROL SERVER)` }, ...grants];
+            : a.owner !== "1" || a.ownerExtra.length > 0
+              ? `login ${OWNER} is ${a.owner === "" ? "missing" : a.owner === "0" ? "enabled" : `in server roles or has rights: ${a.ownerExtra.join(", ")}`}`
+              : null);
+  if (why) throw new WtsError(`wts db setup: the wts procedures in master are not the ones this version of wts creates (${why}), so setup does not change them. A person checks procedures master.dbo.${CLONE} and ${DROP}, certificate ${CERT} and logins ${SIGNER} and ${OWNER} (README decision 7p)`, 2); // guard:G8.7p
+  return [{ status: "unchanged", text: `unchanged procedures master.dbo.${CLONE} and ${DROP} (same text, signed, no private key, ${SIGNER} holds only CONTROL SERVER, ${OWNER} disabled)` }, ...grants];
 }
 
 /** 8b7: the `from` login can drop the source outside wts; read-only. */
@@ -698,8 +726,8 @@ export function msPrintSql(req: Omit<SetupRequest, "password">): string[] {
     setupSql.alignDefaults(role),
     "-- when its password is not the one in the admin variable (or the generated one):",
     setupSql.alignPassword(role, pw),
-    `-- when none of procedures ${CLONE} and ${DROP}, certificate ${CERT} and login ${SIGNER} exists (all exactly as below: unchanged; anything else: refused, never changed):`,
-    setupSql.createProcs("<one-time password, generated, used only in this statement>"),
+    `-- when none of procedures ${CLONE} and ${DROP}, certificate ${CERT} and logins ${SIGNER} and ${OWNER} exists (all exactly as below: unchanged; anything else: refused, never changed):`,
+    setupSql.createProcs("<one-time password, generated, used only in this statement>", "<random password, generated, never stored; the login is disabled>"),
     "-- when not granted yet:",
     setupSql.grantExecute(CLONE, role),
     setupSql.grantExecute(DROP, role),

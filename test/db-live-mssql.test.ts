@@ -52,6 +52,7 @@ before(async () => {
 });
 after(async () => {
   if (!live) return;
+  await sa("EXEC sys.sp_configure N'cross db ownership chaining', 0; RECONFIGURE; ALTER DATABASE [app] SET DB_CHAINING OFF;");
   await sa(`IF DB_ID(N'${MK}') IS NOT NULL DROP DATABASE [${MK}];`);
   for (const l of LOGINS) await sa(`USE [app]; IF USER_ID(N'${l}') IS NOT NULL DROP USER [${l}];`);
   for (const l of LOGINS) await sa(`IF SUSER_ID(N'${l}') IS NOT NULL DROP LOGIN [${l}];`);
@@ -93,6 +94,19 @@ test("7p clone: the marker written by the signed procedure (over any the source 
 });
 
 test("G1 probe on the real server: wts_app cannot drop app; sa, the owner and logins with stronger rights are refused", { skip }, async () => {
+  assert.equal(await mssql.canDropSource(conn("WTS_MS_DB_URL"), "app"), null);
+  // Review B3: with ownership chaining on (the server option, or DB_CHAINING on the source) the probe refuses.
+  for (const [on, off] of [
+    ["EXEC sys.sp_configure N'cross db ownership chaining', 1; RECONFIGURE;", "EXEC sys.sp_configure N'cross db ownership chaining', 0; RECONFIGURE;"],
+    ["ALTER DATABASE [app] SET DB_CHAINING ON;", "ALTER DATABASE [app] SET DB_CHAINING OFF;"],
+  ]) {
+    await sa(on);
+    try {
+      assert.match((await mssql.canDropSource(conn("WTS_MS_DB_URL"), "app")) ?? "", /cross-database ownership chaining is on/, on);
+    } finally {
+      await sa(off);
+    }
+  }
   assert.equal(await mssql.canDropSource(conn("WTS_MS_DB_URL"), "app"), null);
   assert.match((await mssql.canDropSource(conn("WTS_CI_MS_SUPERUSER"), "app")) ?? "", /sa is a member of server role sysadmin|sa has the server right/);
   assert.equal(await mssql.canDropSource(conn("MS_DEV_DB_URL"), "app"), "app owns app");

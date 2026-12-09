@@ -129,8 +129,8 @@ test("rows: only wts|...|. lines are values (padding, prompts and messages are n
   assert.deepEqual(rows("Changed language setting to us_english.\nwts|1|.   \n\n1> wts|x|.\nwts|a|b|.\r\n"), [["1"], ["a", "b"]]);
 });
 
-const SERVER_ROW = (over: Partial<Record<"session" | "login" | "tokens" | "perms" | "grants" | "owner", string>> = {}) =>
-  `wts|${over.session ?? "wts_app"}|${over.login ?? "wts_app"}|${over.tokens ?? "SQL LOGIN:wts_app,SERVER ROLE:public"}|${over.perms ?? "CONNECT SQL,VIEW ANY DATABASE"}|${over.grants ?? "0"}|${over.owner ?? "app"}|.`;
+const SERVER_ROW = (over: Partial<Record<"session" | "login" | "tokens" | "perms" | "grants" | "owner" | "chaining", string>> = {}) =>
+  `wts|${over.session ?? "wts_app"}|${over.login ?? "wts_app"}|${over.tokens ?? "SQL LOGIN:wts_app,SERVER ROLE:public"}|${over.perms ?? "CONNECT SQL,VIEW ANY DATABASE"}|${over.grants ?? "0"}|${over.owner ?? "app"}|${over.chaining ?? "0"}|.`;
 const NO_ACCESS = "wts|0||||0|.";
 const DB_ROW = (over: Partial<Record<"user" | "tokens" | "perms" | "grants", string>> = {}) =>
   `wts|1|${over.user ?? "guest"}|${over.tokens ?? "SQL USER:guest,ROLE:public"}|${over.perms ?? "CONNECT"}|${over.grants ?? "0"}|.`;
@@ -151,6 +151,8 @@ test("G1 probe: every right outside the allowed sets is a reason (deny by defaul
     [probe(SERVER_ROW({ perms: "CONNECT SQL,ALTER ANY DATABASE" })), /server right ALTER ANY DATABASE/],
     [probe(SERVER_ROW({ grants: "1" })), /rights on other logins/],
     [probe(SERVER_ROW({ owner: "WTS_APP" })), /wts_app owns app/],
+    // Review B3: with ownership chaining on, a procedure in a copy could change the source, whatever the rights.
+    [probe(SERVER_ROW({ chaining: "1" })), /cross-database ownership chaining is on .*could change app/],
     [probe(undefined, DB_ROW({ user: "wts_app", tokens: "SQL USER:wts_app,ROLE:public,ROLE:db_backupoperator", perms: "CONNECT" })), /member of db_backupoperator in app/],
     [probe(undefined, DB_ROW({ perms: "CONNECT,BACKUP DATABASE" })), /right BACKUP DATABASE in app/],
     [probe(undefined, DB_ROW({ tokens: "SQL USER:wts_app,ROLE:public,ROLE:db_owner" })), /member of db_owner in app/],
@@ -164,7 +166,7 @@ test("G1 probe: every right outside the allowed sets is a reason (deny by defaul
 test("G1 probe (13d review B7): a session that is not the admin login, or an answer of another shape, never passes", () => {
   assert.match(probe(SERVER_ROW({ login: "app" })) ?? "", /the session runs as app/);
   assert.match(probe(SERVER_ROW({ session: "sa" })) ?? "", /logged in as sa/);
-  for (const out of ["", SERVER_ROW(), `${SERVER_ROW()}\n${NO_ACCESS}\n${NO_ACCESS}`, `${SERVER_ROW().replace("|0|", "|x|")}\n${NO_ACCESS}`, `wts|a|.\n${NO_ACCESS}`, `${SERVER_ROW()}\nwts|0|x|||0|.`, `${SERVER_ROW()}\nwts|2||||0|.`]) {
+  for (const out of ["", SERVER_ROW(), `${SERVER_ROW()}\n${NO_ACCESS}\n${NO_ACCESS}`, `${SERVER_ROW().replace("|0|", "|x|")}\n${NO_ACCESS}`, `${SERVER_ROW({ chaining: "" })}\n${NO_ACCESS}`, `${SERVER_ROW().replace("|0|.", "|.")}\n${NO_ACCESS}`, `wts|a|.\n${NO_ACCESS}`, `${SERVER_ROW()}\nwts|0|x|||0|.`, `${SERVER_ROW()}\nwts|2||||0|.`]) {
     assert.match(probeVerdict(out, "wts_app", "app") ?? "", /answer wts cannot read/, out);
   }
   assert.match(probe(SERVER_ROW({ owner: "" })) ?? "", /not found on the server/);
@@ -276,7 +278,7 @@ test("7p: a clone that fails after BACKUP names its backup file before the error
 });
 
 test("7p: the clone procedure's text is pinned; it takes no path, refuses odd names, other sources, taken copies, and never makes the caller dbo", () => {
-  assert.equal(CLONE_HASH, "1AA457E852702C524C017C27052884354A2F959C9DE5ADA574786B9CE1A77A5A");
+  assert.equal(CLONE_HASH, "3C1644585D5F9D9C7D4A535E3B54A1450EB0B2B82C962EE3456304B75E82C671");
   assert.ok(!/[^\x20-\x7e]/.test(CLONE_PROC), "one line of printable ASCII");
   assert.match(CLONE_PROC, /^CREATE PROCEDURE \[dbo\]\.\[wts_clone_v1\] @source nvarchar\(256\), @copy nvarchar\(256\), @marker nvarchar\(4000\) AS BEGIN /);
   for (const r of [
@@ -301,7 +303,10 @@ test("7p: the clone procedure's text is pinned; it takes no path, refuses odd na
   assert.equal(CLONE_PROC.match(/EXECUTE AS/g)?.length, 1, "the only impersonation: dbo of the new copy, for the roles");
   assert.doesNotMatch(CLONE_PROC, /db_owner|db_backupoperator|REPLACE,|WITH REPLACE|TRUSTWORTHY|IMPERSONATE/);
   // The only ownership change: the copy gets the source's owner (RESTORE names the caller), checked before the backup.
-  assert.deepEqual([...CLONE_PROC.matchAll(/AUTHORIZATION[^;]*;/g)].map((m) => m[0]), ["AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO ' + QUOTENAME(@owner) + N';"]);
+  // Review B3: the copy is owned by the disabled login wts_clone_v1_owner, never the source's owner (no ownership chain).
+  assert.deepEqual([...CLONE_PROC.matchAll(/AUTHORIZATION[^;]*;/g)].map((m) => m[0]), ["AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO [wts_clone_v1_owner];"]);
+  assert.match(CLONE_PROC, /IF SUSER_ID\(N'wts_clone_v1_owner'\) IS NULL OR @owner = N'wts_clone_v1_owner' BEGIN RAISERROR/);
+  assert.match(CLONE_PROC, /IF CASE WHEN EXISTS \(SELECT 1 FROM sys\.configurations c WHERE c\.name = N'cross db ownership chaining' AND CAST\(c\.value_in_use AS int\) = 1\) OR EXISTS \(SELECT 1 FROM sys\.databases d WHERE d\.name = @source AND d\.is_db_chaining_on = 1\) THEN 1 ELSE 0 END = 1 BEGIN RAISERROR\(N'wts_clone_v1: refused: cross-database ownership chaining is on.*BACKUP DATABASE/);
   assert.match(CLONE_PROC, /SELECT @owner = SUSER_SNAME\(d\.owner_sid\) FROM sys\.databases d WHERE d\.name = @source; IF @owner IS NULL .*IF @u = N'dbo' OR @owner = @caller BEGIN RAISERROR\(N'wts_clone_v1: refused: the caller owns the source'.*BACKUP DATABASE/);
   // No REPLACE option on RESTORE (the string function REPLACE quotes values).
   assert.doesNotMatch(CLONE_PROC.replace(/REPLACE\(/g, ""), /\bREPLACE\b/);
@@ -338,17 +343,17 @@ function hashOf(pw: string): string {
 }
 
 const RIGHTS = "wts|sa|sa|1|16|.";
-const FACTS = "wts|app|0|.\nwts||.";
+const FACTS = "wts|app|0|0|.\nwts||.";
 /** The role query's answer: a login row (or none) and the source row (the user mapped to it there). */
 function roleRows(login: Partial<Record<"disabled" | "db" | "lang" | "hash" | "roles" | "rights" | "marker" | "source", string>> | null, mapped = ""): string {
   const l = login && `wts|${login.disabled ?? "0"}|${login.db ?? "master"}|${login.lang ?? "us_english"}|${login.hash ?? hashOf(REQ.password)}|${login.roles ?? ""}|${login.rights ?? ""}|${login.marker ?? roleMarker("wts_app")}|${login.source ?? "app"}|.`;
   return [l, `wts|${mapped}|.`].filter(Boolean).join("\n");
 }
 /** The procedures query's answer: exactly what setup creates, with both EXECUTE grants, unless overridden. */
-function procRow(a: Partial<Record<"cExists" | "cHash" | "cSigned" | "dExists" | "dHash" | "dSigned" | "key" | "type" | "signers" | "rights" | "roles" | "cGranted" | "dGranted", string>> = {}): string {
-  return `wts|${a.cExists ?? "1"}|${a.cHash ?? CLONE_HASH}|${a.cSigned ?? "1"}|${a.dExists ?? "1"}|${a.dHash ?? DROP_HASH}|${a.dSigned ?? "1"}|${a.key ?? "NA"}|${a.type ?? "C"}|${a.signers ?? "1"}|${a.rights ?? "G:CONNECT SQL,G:CONTROL SERVER"}|${a.roles ?? ""}|${a.cGranted ?? "1"}|${a.dGranted ?? "1"}|.`;
+function procRow(a: Partial<Record<"cExists" | "cHash" | "cSigned" | "dExists" | "dHash" | "dSigned" | "key" | "type" | "signers" | "rights" | "roles" | "cGranted" | "dGranted" | "owner" | "ownerExtra", string>> = {}): string {
+  return `wts|${a.cExists ?? "1"}|${a.cHash ?? CLONE_HASH}|${a.cSigned ?? "1"}|${a.dExists ?? "1"}|${a.dHash ?? DROP_HASH}|${a.dSigned ?? "1"}|${a.key ?? "NA"}|${a.type ?? "C"}|${a.signers ?? "1"}|${a.rights ?? "G:CONNECT SQL,G:CONTROL SERVER"}|${a.roles ?? ""}|${a.cGranted ?? "1"}|${a.dGranted ?? "1"}|${a.owner ?? "1"}|${a.ownerExtra ?? ""}|.`;
 }
-const PROCS_NONE = "wts|0||0|0||0|||0|||0|0|.";
+const PROCS_NONE = "wts|0||0|0||0|||0|||0|0|||.";
 const plan = (role: string, facts = FACTS, procs = procRow()) => msSetupPlan(msSetupState(RIGHTS, facts, role, procs, "sa", "app"), REQ);
 const texts = (steps: { status: string; text: string }[]) => steps.map((s) => `${s.status} ${s.text}`);
 
@@ -356,7 +361,7 @@ test("setup (7p): a new login gets its marker in one transaction, no server righ
   const steps = plan(roleRows(null), FACTS, PROCS_NONE);
   assert.deepEqual(texts(steps), [
     "created created login wts_app (its wts login marker in master)",
-    "created created procedures master.dbo.wts_clone_v1 and wts_drop_v1, signed by certificate wts_clone_v1 (private key removed) and its login wts_clone_v1_signer",
+    "created created procedures master.dbo.wts_clone_v1 and wts_drop_v1, signed by certificate wts_clone_v1 (private key removed) and its login wts_clone_v1_signer; the disabled login wts_clone_v1_owner that owns the copies",
     "granted granted EXECUTE on wts_clone_v1 to wts_app",
     "granted granted EXECUTE on wts_drop_v1 to wts_app",
     "aligned recorded source app for wts_app on master.dbo.wts_clone_v1",
@@ -372,7 +377,7 @@ test("setup (7p): a new login gets its marker in one transaction, no server righ
       "COMMIT TRANSACTION;",
     ].join("\n"),
   );
-  assert.match(steps[1].sql!, /^BEGIN TRANSACTION;\nCREATE CERTIFICATE .*\nEXEC \(N'CREATE PROCEDURE \[dbo\]\.\[wts_clone_v1\].*'\);\nEXEC \(N'CREATE PROCEDURE \[dbo\]\.\[wts_drop_v1\].*'\);\nADD SIGNATURE TO \[dbo\]\.\[wts_clone_v1\] .*\nADD SIGNATURE TO \[dbo\]\.\[wts_drop_v1\] .*\nALTER CERTIFICATE \[wts_clone_v1\] REMOVE PRIVATE KEY;\nCREATE LOGIN \[wts_clone_v1_signer\] FROM CERTIFICATE \[wts_clone_v1\];\nGRANT CONTROL SERVER TO \[wts_clone_v1_signer\];\nCOMMIT TRANSACTION;$/);
+  assert.match(steps[1].sql!, /^BEGIN TRANSACTION;\nCREATE CERTIFICATE .*\nEXEC \(N'CREATE PROCEDURE \[dbo\]\.\[wts_clone_v1\].*'\);\nEXEC \(N'CREATE PROCEDURE \[dbo\]\.\[wts_drop_v1\].*'\);\nADD SIGNATURE TO \[dbo\]\.\[wts_clone_v1\] .*\nADD SIGNATURE TO \[dbo\]\.\[wts_drop_v1\] .*\nALTER CERTIFICATE \[wts_clone_v1\] REMOVE PRIVATE KEY;\nCREATE LOGIN \[wts_clone_v1_signer\] FROM CERTIFICATE \[wts_clone_v1\];\nGRANT CONTROL SERVER TO \[wts_clone_v1_signer\];\nCREATE LOGIN \[wts_clone_v1_owner\] WITH PASSWORD = N'Aa1-[0-9a-f]{48}', CHECK_POLICY = ON;\nALTER LOGIN \[wts_clone_v1_owner\] DISABLE;\nCOMMIT TRANSACTION;$/);
   assert.notEqual(steps[1].sql, plan(roleRows(null), FACTS, PROCS_NONE)[1].sql, "a new certificate password every run");
 });
 
@@ -403,11 +408,18 @@ test("decision 7n: an existing login without the wts login marker is refused by 
 test("G8 rule 4 (7p): a marked login that could copy, back up or drop by itself, or serves another source, is refused, never changed", () => {
   const refused = (state: string, re: RegExp, facts = FACTS) => assert.throws(() => plan(state, facts), (e: Error & { exitCode?: number }) => re.test(e.message) && e.exitCode === 2, re.source);
   refused(roleRows({ roles: "sysadmin" }), /is a member of server role sysadmin; setup never adopts/);
-  refused(roleRows({}), /login wts_app owns app/, "wts|wts_app|0|.\nwts||.");
+  refused(roleRows({}), /login wts_app owns app/, "wts|wts_app|0|0|.\nwts||.");
   refused(roleRows({ rights: "CREATE ANY DATABASE" }), /has the server right CREATE ANY DATABASE \(with CREATE ANY DATABASE it could RESTORE or ATTACH/);
   refused(roleRows({ rights: "ALTER ANY LOGIN" }), /has the server right ALTER ANY LOGIN/);
   refused(roleRows({}, "wts_app"), /has user wts_app in app \(db_backupoperator there writes files anywhere/);
   refused(roleRows({ source: "other" }), /is set up for source other; one login copies one source/);
+});
+
+test("review B3: setup refuses, before any statement, when ownership chaining is on for the server or the source", () => {
+  for (const login of [null, {}]) {
+    assert.throws(() => plan(roleRows(login), "wts|app|0|1|.\nwts||.", PROCS_NONE), (e: Error & { exitCode?: number }) => /cross-database ownership chaining is on .*turn it off/.test(e.message) && e.exitCode === 2);
+  }
+  assert.throws(() => plan(roleRows(null), "wts|app|0|x|.\nwts||."), /cannot read \(facts\)/);
 });
 
 test("setup refuses a superuser that is not sysadmin, a server older than 2019, or a session that is someone else", () => {
@@ -420,7 +432,7 @@ test("setup refuses a superuser that is not sysadmin, a server older than 2019, 
 
 test("decision 7p: setup creates the procedures only when none of their objects exists, leaves exact ones alone, refuses anything else before any statement", () => {
   assert.deepEqual(texts(plan(roleRows({})).slice(1)), [
-    "unchanged unchanged procedures master.dbo.wts_clone_v1 and wts_drop_v1 (same text, signed, no private key, wts_clone_v1_signer holds only CONTROL SERVER)",
+    "unchanged unchanged procedures master.dbo.wts_clone_v1 and wts_drop_v1 (same text, signed, no private key, wts_clone_v1_signer holds only CONTROL SERVER, wts_clone_v1_owner disabled)",
     "unchanged unchanged EXECUTE on wts_clone_v1 of wts_app",
     "unchanged unchanged EXECUTE on wts_drop_v1 of wts_app",
     "unchanged unchanged source app of wts_app on master.dbo.wts_clone_v1",
@@ -437,8 +449,12 @@ test("decision 7p: setup creates the procedures only when none of their objects 
     [procRow({ roles: "sysadmin" }), /in server role sysadmin/],
     [procRow({ rights: "G:CONTROL SERVER,G:ALTER ANY LOGIN" }), /server rights G:CONTROL SERVER, G:ALTER ANY LOGIN/],
     [procRow({ rights: "G:CONNECT SQL" }), /server rights G:CONNECT SQL/],
-    ["wts|0||0|0||0|NA||0|||0|0|.", /procedure wts_clone_v1 is missing/],
-    ["wts|0||0|0||0|||1|||0|0|.", /procedure wts_clone_v1 is missing/],
+    ["wts|0||0|0||0|NA||0|||0|0|||.", /procedure wts_clone_v1 is missing/],
+    ["wts|0||0|0||0|||1|||0|0|||.", /procedure wts_clone_v1 is missing/],
+    ["wts|0||0|0||0|||0|||0|0|1||.", /procedure wts_clone_v1 is missing/],
+    [procRow({ owner: "" }), /login wts_clone_v1_owner is missing/],
+    [procRow({ owner: "0" }), /login wts_clone_v1_owner is enabled/],
+    [procRow({ ownerExtra: "sysadmin" }), /login wts_clone_v1_owner is in server roles or has rights: sysadmin/],
   ] as const) {
     assert.throws(() => plan(roleRows({}), FACTS, procs), (e: Error & { exitCode?: number }) => why.test(e.message) && /setup does not change them/.test(e.message) && e.exitCode === 2, procs);
     assert.throws(() => plan(roleRows(null), FACTS, procs), why, "refused before the login is created too");
@@ -465,6 +481,8 @@ test("G8 (7p): setup emits only rule 3's statements and exactly the 7p statement
     /^ALTER CERTIFICATE \[wts_clone_v1\] REMOVE PRIVATE KEY;$/,
     /^CREATE LOGIN \[wts_clone_v1_signer\] FROM CERTIFICATE \[wts_clone_v1\];$/,
     /^GRANT CONTROL SERVER TO \[wts_clone_v1_signer\];$/,
+    /^CREATE LOGIN \[wts_clone_v1_owner\] WITH PASSWORD = N'[^']*', CHECK_POLICY = ON;$/,
+    /^ALTER LOGIN \[wts_clone_v1_owner\] DISABLE;$/,
     new RegExp(`^${esc(REC)}$`),
     /^GRANT EXECUTE ON OBJECT::\[dbo\]\.\[wts_clone_v1\] TO \[wts_app\];$/,
     /^GRANT EXECUTE ON OBJECT::\[dbo\]\.\[wts_drop_v1\] TO \[wts_app\];$/,
@@ -499,8 +517,8 @@ test("the password hash check: the right password matches, any other or a hash o
 
 test("hardening warning (8b7): the from login is a sysadmin, owns the source, or is in db_owner there", () => {
   const st = (facts: string) => msSetupState(RIGHTS, facts, roleRows(null), procRow(), "sa", "app");
-  assert.deepEqual(msSetupWarnings(st("wts|app|0|.\nwts||."), REQ), ['login app owns app, so anything holding MS_DEV_DB_URL can drop it outside wts (README "Hardening")']);
-  assert.match(msSetupWarnings(st("wts|sa|1|.\nwts||."), REQ)[0], /login app is a sysadmin/);
-  assert.match(msSetupWarnings(st("wts|sa|0|.\nwts|db_datareader,db_owner|."), REQ)[0], /member of db_owner in app/);
-  assert.deepEqual(msSetupWarnings(st("wts|sa|0|.\nwts|db_datareader|."), REQ), []);
+  assert.deepEqual(msSetupWarnings(st("wts|app|0|0|.\nwts||."), REQ), ['login app owns app, so anything holding MS_DEV_DB_URL can drop it outside wts (README "Hardening")']);
+  assert.match(msSetupWarnings(st("wts|sa|1|0|.\nwts||."), REQ)[0], /login app is a sysadmin/);
+  assert.match(msSetupWarnings(st("wts|sa|0|0|.\nwts|db_datareader,db_owner|."), REQ)[0], /member of db_owner in app/);
+  assert.deepEqual(msSetupWarnings(st("wts|sa|0|0|.\nwts|db_datareader|."), REQ), []);
 });
