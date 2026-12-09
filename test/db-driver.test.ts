@@ -843,16 +843,16 @@ test("store id: created once, the same for every Store of the repo; a damaged fi
 
 // ---- a dialect whose snapshot creates the database (mssql RESTORE, slice 13h) ----------------
 
-test("createsBySnapshot: no createDatabase; the marker is written after the snapshot, and the drop gets the checked marker", async () => {
+test("createsBySnapshot: no createDatabase or writeMarker; the snapshot gets the marker and writes it, and the drop gets the checked marker", async () => {
   const { a, store, ctx } = setup();
   const d = DIALECTS.postgres!;
   let dropMarker: string | undefined;
   DIALECTS.postgres = {
     ...d,
     createsBySnapshot: true,
-    async snapshot(conn, source, db, t, log) {
+    async snapshot(conn, source, db, t, log, marker) {
       await d.snapshot(conn, source, db, t, log);
-      server.dbs.set(db, { marker: "restored from the source: its own property" });
+      server.dbs.set(db, { marker: marker ?? "no marker was passed" }); // mssql: the clone procedure writes it (7p)
     },
     async dropDatabase(conn, db, opts) {
       dropMarker = opts.marker;
@@ -861,9 +861,9 @@ test("createsBySnapshot: no createDatabase; the marker is written after the snap
   };
   const r = await run(() => ensureResources(ctx(a)));
   assert.equal(r.error, undefined, r.error?.message);
-  assert.deepEqual(server.calls, ["checkTools", "canDropSource app", "exists app_feat_login", "snapshot app->app_feat_login", "writeMarker app_feat_login", "readMarker app_feat_login"]);
+  assert.deepEqual(server.calls, ["checkTools", "canDropSource app", "exists app_feat_login", "snapshot app->app_feat_login", "readMarker app_feat_login"]);
   const marker = server.dbs.get("app_feat_login")!.marker!;
-  assert.match(marker, new RegExp(`^wts-owner:v1:\{"wts":"${store.id()}"`), "the restored property is overwritten");
+  assert.match(marker, new RegExp(`^wts-owner:v1:\{"wts":"${store.id()}"`), "the snapshot was given the marker");
   const drop = await dropOf(ctx(a), a);
   assert.equal(drop.error, undefined, drop.error?.message);
   assert.equal(dropMarker, marker, "the drop is told which marker was checked");

@@ -14,16 +14,19 @@
 //   with `env -u` (docker.ts CLIENT_ENV), the host's are dropped (dropEnv);
 // - the G1 probe checks who the session is (ORIGINAL_LOGIN, SUSER_SNAME) and allows only a fixed
 //   set of rights: anything else, sysadmin or db_owner included, is a reason to refuse;
-// - a restored copy belongs to the source's dbo, not to the restricted login that restored it (CI
-//   run 48248643270), so after RESTORE the login calls the certificate-signed procedure setup made
-//   (decision 7o), which makes it dbo of a database it restored and of nothing else.
+// - decision 7p: the restricted login cannot BACKUP, RESTORE, ATTACH or create a database itself
+//   (13h review B1, B2). It holds only EXECUTE on two certificate-signed procedures setup makes in
+//   master: wts_clone_v1 copies the source recorded for the login to a copy with server-chosen file
+//   names and gives the login a user there (never dbo), and wts_drop_v1 drops only a copy
+//   wts_clone_v1 made for that login, with the marker wts just checked.
 import crypto from "node:crypto";
 import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
 import type { Conn, ConnInfo, Dialect, SetupRequest, SetupStep } from "./dialect.js";
+import { roleMarker } from "./guards.js";
 import { tools, type ToolCall } from "./run-tool.js";
 
-/** Seconds for one statement batch (catalog reads, marker, drop). BACKUP and RESTORE get the resource's timeout. */
+/** Seconds for one statement batch (catalog reads, marker, drop). The clone gets the resource's timeout. */
 const STATEMENT_TIMEOUT_SEC = 60;
 /** sqlcmd in the server's image: tools18 (2022 CU14 / 2019 CU28 and later), then the older path (9). */
 export const SQLCMD_PATHS = ["/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/bin/sqlcmd"] as const;
@@ -31,12 +34,16 @@ export const SQLCMD_PATHS = ["/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/
 const MSSQL_ENV = /^(SQLCMD|ODBC)/i;
 /** SQL Server 2019 (15) has SERVERPROPERTY('InstanceDefaultBackupPath') (9a). */
 const MIN_MAJOR = 15;
-/** The extended property names of the copy marker (6c) and the login marker (7n). */
+/** Extended properties: the copy marker (6c), the clone record (7p), the login marker (7n), the login's source (7p). */
 const MARKER_NAME = "wts_owner";
+const CLONE_NAME = "wts_clone";
 const ROLE_MARKER_NAME = "wts_role";
-/** Decision 7o: the adopt procedure in master, its certificate, and the login made from that certificate. */
-export const ADOPT = "wts_adopt_v1";
-export const ADOPT_SIGNER = "wts_adopt_v1_signer";
+const SOURCE_NAME = "wts_source";
+/** Decision 7p: the two procedures in master, the certificate that signs both, and the login made from it. */
+export const CLONE = "wts_clone_v1";
+export const DROP = "wts_drop_v1";
+export const CERT = "wts_clone_v1";
+export const SIGNER = "wts_clone_v1_signer";
 
 /** A bracketed name. Only database-name characters (isDatabaseName) are accepted, so there is no ] to escape. */
 export function ident(name: string): string {
@@ -86,39 +93,16 @@ export const sql = {
   state: (db: string) => `${row("d.state_desc")} FROM sys.databases d WHERE d.name = ${literal(db)};`,
   /** The extended property on the database itself (class 0); one row, or none. Run only when the copy is ONLINE. */
   readMarker: (db: string) => `${row(`COALESCE(CAST(e.value AS nvarchar(4000)), N'')`)} FROM ${ident(db)}.sys.extended_properties e WHERE e.class = 0 AND e.name = N'${MARKER_NAME}';`,
-  /** A backup of a wts copy carries the property, so it is always overwritten after RESTORE (6c). */
-  writeMarker: (db: string, marker: string) =>
-    [
-      `USE ${ident(db)};`,
-      `IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N'${MARKER_NAME}') BEGIN EXEC sys.sp_updateextendedproperty @name = N'${MARKER_NAME}', @value = ${literal(marker)}; END`,
-      `ELSE BEGIN EXEC sys.sp_addextendedproperty @name = N'${MARKER_NAME}', @value = ${literal(marker)}; END;`,
-    ].join("\n"),
-  /**
-   * The check and the drop in one batch (6c): only while the marker is still exactly the one the
-   * driver just checked. SINGLE_USER (closing other sessions) only with --force, as postgres's WITH (FORCE).
-   */
-  drop: (db: string, marker: string, force: boolean) =>
-    [
-      `IF (SELECT CAST(e.value AS nvarchar(4000)) FROM ${ident(db)}.sys.extended_properties e WHERE e.class = 0 AND e.name = N'${MARKER_NAME}') = ${literal(marker)}`,
-      `BEGIN ${force ? `ALTER DATABASE ${ident(db)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; ` : ""}DROP DATABASE ${ident(db)}; END`,
-      `ELSE RAISERROR(N'wts: the marker of the database changed after it was checked; nothing was dropped', 16, 1);`,
-    ].join("\n"),
-  /** The server's own directories (9a): backup, data, log. */
-  paths: () =>
-    `${row(...["InstanceDefaultBackupPath", "InstanceDefaultDataPath", "InstanceDefaultLogPath"].map((p) => `COALESCE(CAST(SERVERPROPERTY(N'${p}') AS nvarchar(4000)), N'')`))};`,
-  /** The source's files (logical names for RESTORE ... MOVE); sys.database_files needs only public in the source. */
-  files: (source: string) => [`USE ${ident(source)};`, `${row(n("f.file_id"), "f.type_desc", "f.name")} FROM sys.database_files f ORDER BY f.file_id;`].join("\n"),
-  backup: (source: string, file: string) => `BACKUP DATABASE ${ident(source)} TO DISK = ${literal(file)} WITH COPY_ONLY, INIT, FORMAT;`,
-  /** Whether this login may run the adopt procedure (7o); checked before BACKUP, so a missing setup leaves no copy behind. */
-  canAdopt: () => `${row(n(`COALESCE(HAS_PERMS_BY_NAME(N'master.dbo.${ADOPT}', N'OBJECT', N'EXECUTE'), 0)`))};`,
-  /** After RESTORE: the login becomes dbo of the copy it restored (7o). The procedure refuses anything else. */
-  adopt: (db: string) => `EXEC [master].[dbo].[${ADOPT}] @db = ${literal(db)};`,
-  /** Never REPLACE: without it, RESTORE refuses to overwrite an existing database (4b). */
-  restore: (db: string, file: string, moves: { logical: string; physical: string }[]) =>
-    `RESTORE DATABASE ${ident(db)} FROM DISK = ${literal(file)} WITH ${moves.map((m) => `MOVE ${literal(m.logical)} TO ${literal(m.physical)}`).join(", ")}, RECOVERY;`,
+  /** Whether this login may run both procedures (7p); checked before the clone, so a server without setup is named. */
+  canClone: () => `${row(...[CLONE, DROP].map((p) => n(`COALESCE(HAS_PERMS_BY_NAME(N'master.dbo.${p}', N'OBJECT', N'EXECUTE'), 0)`)))};`,
+  /** 7p: BACKUP of the recorded source, RESTORE as `copy`, a user for the caller, the marker; one call, no path from wts. */
+  clone: (source: string, copy: string, marker: string) => `EXEC [master].[dbo].[${CLONE}] @source = ${literal(source)}, @copy = ${literal(copy)}, @marker = ${literal(marker)};`,
+  /** 7p: the marker check and the drop in one call, only for a copy wts_clone_v1 made for this login (6c). */
+  drop: (db: string, marker: string, force: boolean) => `EXEC [master].[dbo].[${DROP}] @db = ${literal(db)}, @marker = ${literal(marker)}, @force = ${force ? 1 : 0};`,
   /**
    * G1 probe (6a), two rows. Server: login|login name|server tokens|server rights|grants on logins|owner of the source.
-   * Source: user|database tokens|database rights|grants on users. Run as the role, in master.
+   * Source: can open it|user|database tokens|database rights|grants on users (all empty when it cannot open it).
+   * Run as the role, in master.
    */
   probe: (source: string) =>
     [
@@ -130,21 +114,24 @@ export const sql = {
         n("(SELECT COUNT(*) FROM sys.server_permissions p WHERE p.class = 101 AND p.state IN (N'G', N'W') AND p.grantee_principal_id IN (SELECT t.principal_id FROM sys.login_token t))"),
         `COALESCE((SELECT SUSER_SNAME(d.owner_sid) FROM sys.databases d WHERE d.name = ${literal(source)}), N'')`,
       )};`,
-      `USE ${ident(source)};`,
-      `${row(
-        "USER_NAME()",
-        list(`t.type${COLLATE} + N':' + t.name${COLLATE}`, "FROM sys.user_token t WHERE t.usage = N'GRANT OR DENY'"),
-        list("p.permission_name", "FROM sys.fn_my_permissions(NULL, N'DATABASE') p"),
-        n("(SELECT COUNT(*) FROM sys.database_permissions p WHERE p.class = 4 AND p.state IN (N'G', N'W') AND p.grantee_principal_id IN (SELECT t.principal_id FROM sys.user_token t))"),
-      )};`,
+      `IF HAS_DBACCESS(${literal(source)}) = 1 EXEC (${literal(
+        `USE ${ident(source)}; ${row(
+          "N'1'",
+          "USER_NAME()",
+          list(`t.type${COLLATE} + N':' + t.name${COLLATE}`, "FROM sys.user_token t WHERE t.usage = N'GRANT OR DENY'"),
+          list("p.permission_name", "FROM sys.fn_my_permissions(NULL, N'DATABASE') p"),
+          n("(SELECT COUNT(*) FROM sys.database_permissions p WHERE p.class = 4 AND p.state IN (N'G', N'W') AND p.grantee_principal_id IN (SELECT t.principal_id FROM sys.user_token t))"),
+        )};`,
+      )});`,
+      `ELSE ${row("N'0'", "N''", "N''", "N''", "N'0'")};`,
     ].join("\n"),
 };
 
-/** Server rights the restricted login may have (deny by default): log in, see database names, create copies. */
-export const ALLOWED_SERVER = ["CONNECT SQL", "VIEW ANY DATABASE", "CREATE ANY DATABASE"];
-/** Rights in the source: db_backupoperator's (BACKUP, CHECKPOINT) and what public has by default. */
-export const ALLOWED_DATABASE = ["CONNECT", "BACKUP DATABASE", "BACKUP LOG", "CHECKPOINT", "VIEW ANY COLUMN ENCRYPTION KEY DEFINITION", "VIEW ANY COLUMN MASTER KEY DEFINITION"];
-const ALLOWED_ROLES = ["public", "db_backupoperator"];
+/** Server rights the restricted login may have (deny by default): log in and see database names; nothing that creates a database (7p). */
+export const ALLOWED_SERVER = ["CONNECT SQL", "VIEW ANY DATABASE"];
+/** Rights in the source, when it can open it at all (guest): what public has by default. No BACKUP (review B2). */
+export const ALLOWED_DATABASE = ["CONNECT", "VIEW ANY COLUMN ENCRYPTION KEY DEFINITION", "VIEW ANY COLUMN MASTER KEY DEFINITION"];
+const ALLOWED_ROLES = ["public"];
 
 /** The values of the `wts|...|.` rows in sqlcmd's output. */
 export function rows(out: string): string[][] {
@@ -164,9 +151,9 @@ export function rows(out: string): string[][] {
 export function probeVerdict(out: string, user: string, source: string): string | null {
   const r = rows(out);
   const unreadable = `the G1 probe gave an answer wts cannot read (${out.trim().slice(0, 80)})`;
-  if (r.length !== 2 || r[0].length !== 6 || r[1].length !== 4 || !/^\d+$/.test(r[0][4]) || !/^\d+$/.test(r[1][3])) return unreadable;
+  if (r.length !== 2 || r[0].length !== 6 || r[1].length !== 5 || !/^\d+$/.test(r[0][4]) || !/^[01]$/.test(r[1][0]) || !/^\d+$/.test(r[1][4])) return unreadable;
   const [session, login, srvTokens, srvPerms, loginGrants, owner] = r[0];
-  const [, dbTokens, dbPerms, userGrants] = r[1];
+  const [access, dbUser, dbTokens, dbPerms, userGrants] = r[1];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   if (!same(session, user) || !same(login, user)) return `the session runs as ${login} (logged in as ${session}), not as ${user}`;
   if (owner === "") return `source database ${source} not found on the server (or the probe could not read it)`;
@@ -175,6 +162,7 @@ export function probeVerdict(out: string, user: string, source: string): string 
   for (const t of items(srvTokens)) if (!same(t, `SQL LOGIN:${user}`) && t !== "SERVER ROLE:public") return `${user} is a member of server role ${t.replace(/^[^:]*:/, "")}`;
   for (const p of items(srvPerms)) if (!ALLOWED_SERVER.includes(p)) return `${user} has the server right ${p}`;
   if (loginGrants !== "0") return `${user} has rights on other logins (IMPERSONATE, ALTER or CONTROL)`;
+  if (access === "0") return dbUser === "" && dbTokens === "" && dbPerms === "" && userGrants === "0" ? null : unreadable;
   const users = items(dbTokens).filter((t) => t.startsWith("SQL USER:"));
   if (users.length !== 1) return `the session in ${source} is not one database user (${dbTokens})`;
   for (const t of items(dbTokens)) if (!t.startsWith("SQL USER:") && !ALLOWED_ROLES.map((x) => `ROLE:${x}`).includes(t)) return `${user} is a member of ${t.replace(/^[^:]*:/, "")} in ${source}`;
@@ -228,22 +216,18 @@ const one = (out: string, what: string): string[] => {
   return r[0];
 };
 
-/** A directory the server reported: an absolute Linux path (the container's), plain ASCII, no "..". */
-function serverDir(dir: string, what: string): string {
-  const d = dir.replace(/\/+$/, "");
-  if (!/^\/[\x21-\x7e ]*$/.test(dir) || dir.split("/").includes("..")) throw new Error(`the server's ${what} directory ${JSON.stringify(dir)} is not a plain Linux path; wts runs mssql only in a Linux container`);
-  return d;
-}
-
-/** RESTORE ... MOVE targets: the copy's own files next to the server's data and log files (9). */
-export function moves(files: string[][], database: string, dataDir: string, logDir: string): { logical: string; physical: string }[] {
-  if (files.length === 0) throw new Error("the source has no files wts can read (sys.database_files)");
-  return files.map(([id, type, logical]) => {
-    if (!/^\d+$/.test(id ?? "")) throw new Error("the server gave an answer wts cannot read (files)");
-    if (type === "ROWS") return { logical, physical: `${dataDir}/${database}${id === "1" ? ".mdf" : `_${id}.ndf`}` };
-    if (type === "LOG") return { logical, physical: `${logDir}/${database}_${id}.ldf` };
-    throw new WtsError(`the source has a ${type} file (${logical}); wts copies only databases whose files are data and log files`);
-  });
+/**
+ * The backup file the clone procedure names (`<backup dir>/wts-clone-<copy>-<guid>.bak`), when the
+ * answer has exactly that shape: an absolute Linux path of printable ASCII without "..", or null.
+ */
+export function cloneBackupFile(out: string, copy: string): string | null {
+  const r = rows(out);
+  if (r.length !== 1 || r[0].length !== 2) return null;
+  const file = r[0][0];
+  const name = `wts-clone-${copy}-`;
+  const base = file.slice(file.lastIndexOf("/") + 1);
+  if (!/^\/[\x21-\x7e]*$/.test(file) || file.split("/").includes("..") || !base.startsWith(name) || !/^[0-9a-f-]{36}\.bak$/.test(base.slice(name.length))) return null;
+  return file;
 }
 
 export const mssql: Dialect = {
@@ -277,11 +261,11 @@ export const mssql: Dialect = {
   },
 
   async createDatabase() {
-    throw new Error("mssql copies are created by RESTORE (the snapshot)");
+    throw new Error("mssql copies are created by the clone procedure (the snapshot)");
   },
 
-  async writeMarker(conn, database, marker) {
-    await query(conn, "master", sql.writeMarker(database, marker));
+  async writeMarker() {
+    throw new Error("mssql: the clone procedure writes the marker (README 7p)");
   },
 
   async readMarker(conn, database) {
@@ -292,30 +276,27 @@ export const mssql: Dialect = {
     return r.length === 1 ? r[0].join("|") : null;
   },
 
-  async snapshot(conn, source, database, timeoutSec, log) {
-    const [backupDir, dataDir, logDir] = one(await query(conn, "master", sql.paths()), "paths").map((d, i) => serverDir(d, ["backup", "data", "log"][i]));
-    if (one(await query(conn, "master", sql.canAdopt()), "adopt")[0] !== "1") throw new WtsError(`mssql: login ${conn.info.user} cannot run master.dbo.${ADOPT}, which makes it the owner of the copies it restores (README decision 7o); run wts db setup`);
-    const targets = moves(rows(await query(conn, "master", sql.files(source))), database, dataDir, logDir);
-    // One file per copy, so two worktrees copying the same source never share it; deleted after (9a).
-    const bak = `${backupDir}/wts-snapshot-${database}.bak`;
+  async snapshot(conn, source, database, timeoutSec, log, marker) {
+    if (marker === undefined) throw new Error("mssql: the clone procedure needs the marker (createsBySnapshot)");
+    const can = one(await query(conn, "master", sql.canClone()), "clone");
+    if (can.join(",") !== "1,1") throw new WtsError(`mssql: login ${conn.info.user} cannot run master.dbo.${CLONE} and master.dbo.${DROP}, which copy and drop for it (README decision 7p); run wts db setup`);
+    log(`EXEC master.dbo.${CLONE} @source = ${source}, @copy = ${database} (in container ${conn.docker}: BACKUP to the server's backup directory, RESTORE with the server's file names, a user for ${conn.info.user}, the marker)`);
+    const out = await query(conn, "master", sql.clone(source, database, marker), timeoutSec);
+    // The procedure tries to delete its backup file itself (xp_delete_file); this removes it when it could not (9a).
+    const bak = cloneBackupFile(out, database);
+    if (bak === null) {
+      log(`the clone procedure did not name its backup file in the expected form; nothing deleted (${out.trim().slice(0, 120)})`);
+      return;
+    }
     try {
-      log(`BACKUP DATABASE ${source} WITH COPY_ONLY to ${bak} (in container ${conn.docker})`);
-      await query(conn, "master", sql.backup(source, bak), timeoutSec);
-      log(`RESTORE DATABASE ${database} WITH MOVE (${targets.length} files to ${dataDir}, ${logDir})`);
-      await query(conn, "master", sql.restore(database, bak, targets), timeoutSec);
-      log(`EXEC master.dbo.${ADOPT} @db = ${database} (${conn.info.user} becomes dbo of its copy)`);
-      await query(conn, "master", sql.adopt(database));
-    } finally {
-      try {
-        await tools.run({ argv: ["rm", "-f", "--", bak], docker: conn.docker, dockerTarget: conn.dockerTarget }, STATEMENT_TIMEOUT_SEC);
-      } catch (e) {
-        log(`could not delete ${bak} in the container: ${(e as Error).message}`);
-      }
+      await tools.run({ argv: ["rm", "-f", "--", bak], docker: conn.docker, dockerTarget: conn.dockerTarget }, STATEMENT_TIMEOUT_SEC);
+    } catch (e) {
+      log(`could not delete ${bak} in the container: ${(e as Error).message}`);
     }
   },
 
   async dropDatabase(conn, database, opts) {
-    if (opts.marker === undefined) throw new Error("mssql drops only with the marker just checked (one batch)");
+    if (opts.marker === undefined) throw new Error("mssql drops only with the marker just checked (one call)");
     await query(conn, "master", sql.drop(database, opts.marker, opts.force));
   },
 
@@ -329,7 +310,7 @@ export const mssql: Dialect = {
         await query(su, "master", setupSql.rights()),
         await query(su, "master", setupSql.facts(req.source, req.fromUser)),
         await query(su, "master", setupSql.role(req.role, req.source)),
-        await query(su, "master", setupSql.adopt(req.role)),
+        await query(su, "master", setupSql.procs(req.role)),
         su.info.user,
         req.source,
       );
@@ -343,12 +324,94 @@ export const mssql: Dialect = {
   },
 };
 
-// ---- wts db setup (8b4, G8, decision 7n) -------------------------------------------------------
+// ---- decision 7p: the clone and drop procedures ------------------------------------------------
 
-/** The value of the login marker: an extended property on the login's user in master (7n). */
-export function roleMarker(role: string): string {
-  return `wts-role:v1:${JSON.stringify({ role, by: "wts db setup" })}`;
-}
+const BIN = "COLLATE Latin1_General_100_BIN2";
+const SYSTEM = "(N'master', N'model', N'msdb', N'tempdb')";
+const refusal = (proc: string, why: string) => `BEGIN RAISERROR(N'${proc}: refused: ${why}', 16, 1); RETURN 1; END;`;
+/** The checks both procedures start with: plain names, and a session that runs as the login that connected. */
+const plainName = (v: string) => `${v} IS NULL OR LEN(${v}) = 0 OR LEN(${v}) > 128 OR ${v} ${BIN} LIKE N'%[^A-Za-z0-9_$.-]%'`;
+const SESSION_CHECK = (proc: string) => `IF @caller IS NULL OR @sid IS NULL OR SUSER_SNAME() <> @caller ${refusal(proc, "the session does not run as the login that connected")}`;
+const RECORDED_SOURCE = `SELECT @rec = CAST(e.value AS nvarchar(256)) FROM sys.database_principals u JOIN sys.extended_properties e ON e.class = 4 AND e.major_id = u.principal_id AND e.name = N'${SOURCE_NAME}' WHERE u.sid = @sid;`;
+
+/**
+ * wts_clone_v1 (7p), one line of printable ASCII (sent as one N'' literal, so no line can start
+ * with GO). It takes no path: the backup file is `<InstanceDefaultBackupPath>/wts-clone-<copy>-<guid>.bak`
+ * (a new name, so it never overwrites a file), the copy's files are `<data>/<copy>.mdf`,
+ * `<data>/<copy>_<id>.ndf` and `<log>/<copy>_<id>.ldf` (RESTORE without REPLACE never overwrites an
+ * existing file). It refuses odd names, a session that runs as another login, any source other than
+ * the one setup recorded for the login, a system database or a database snapshot as source, a copy
+ * name that is taken, and a source with files that are not data or log files. After RESTORE it
+ * writes the clone record and the marker on the copy, removes a user of the caller's SID copied from
+ * the source, and creates the caller's user: db_datareader, db_datawriter, db_ddladmin and EXECUTE,
+ * REFERENCES, VIEW DEFINITION (never dbo or db_owner, which could BACKUP the copy to any path).
+ * The copy keeps the source's owner (in sys.databases as well as dbo; RESTORE would name the caller), and
+ * a caller that owns the source or is dbo there is refused before anything is copied. Last, it deletes its backup file (xp_delete_file) and
+ * returns the file's path, so wts can remove it when that did not work.
+ */
+export const CLONE_PROC = [
+  `CREATE PROCEDURE [dbo].[${CLONE}] @source nvarchar(256), @copy nvarchar(256), @marker nvarchar(4000) AS BEGIN`,
+  "SET NOCOUNT ON; SET XACT_ABORT ON;",
+  "DECLARE @caller sysname = ORIGINAL_LOGIN(); DECLARE @sid varbinary(85) = SUSER_SID(ORIGINAL_LOGIN()); DECLARE @t nchar(1) = NCHAR(39); DECLARE @rec nvarchar(256); DECLARE @dir nvarchar(4000); DECLARE @data nvarchar(4000); DECLARE @log nvarchar(4000); DECLARE @bak nvarchar(4000); DECLARE @moves nvarchar(max); DECLARE @u sysname; DECLARE @q nvarchar(max); DECLARE @clone nvarchar(400); DECLARE @owner sysname;",
+  "DECLARE @files TABLE (id int, kind nvarchar(60), name nvarchar(128));",
+  `IF ${plainName("@source")} OR ${plainName("@copy")} OR @marker IS NULL OR LEN(@marker) = 0 OR @marker ${BIN} LIKE N'%[^ -~]%' ${refusal(CLONE, "not plain database names, or a marker that is not printable ASCII")}`,
+  SESSION_CHECK(CLONE),
+  RECORDED_SOURCE,
+  `IF @rec IS NULL OR @rec ${BIN} <> @source ${BIN} ${refusal(CLONE, "not the source wts db setup recorded for this login")}`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.databases d WHERE d.name = @source AND d.database_id > 4 AND d.name NOT IN ${SYSTEM} AND d.state = 0 AND d.source_database_id IS NULL) ${refusal(CLONE, "the source is not an online user database")}`,
+  `SELECT @owner = SUSER_SNAME(d.owner_sid) FROM sys.databases d WHERE d.name = @source; IF @owner IS NULL ${refusal(CLONE, "the owner of the source is not a login")}`,
+  "SET @q = N'SELECT @u = name FROM ' + QUOTENAME(@source) + N'.sys.database_principals WHERE sid = @s'; EXEC sys.sp_executesql @q, N'@u sysname OUTPUT, @s varbinary(85)', @u = @u OUTPUT, @s = @sid;",
+  `IF @u = N'dbo' OR @owner = @caller ${refusal(CLONE, "the caller owns the source")}`,
+  `IF DB_ID(@copy) IS NOT NULL OR @copy IN ${SYSTEM} OR @copy = @source ${refusal(CLONE, "the copy name is taken")}`,
+  "SET @dir = CAST(SERVERPROPERTY(N'InstanceDefaultBackupPath') AS nvarchar(4000)); SET @data = CAST(SERVERPROPERTY(N'InstanceDefaultDataPath') AS nvarchar(4000)); SET @log = CAST(SERVERPROPERTY(N'InstanceDefaultLogPath') AS nvarchar(4000));",
+  `IF @dir IS NULL OR @data IS NULL OR @log IS NULL OR LEFT(@dir, 1) <> N'/' OR LEFT(@data, 1) <> N'/' OR LEFT(@log, 1) <> N'/' ${refusal(CLONE, "the server directories are not Linux paths")}`,
+  "IF RIGHT(@dir, 1) <> N'/' SET @dir = @dir + N'/'; IF RIGHT(@data, 1) <> N'/' SET @data = @data + N'/'; IF RIGHT(@log, 1) <> N'/' SET @log = @log + N'/';",
+  "SET @bak = @dir + N'wts-clone-' + @copy + N'-' + LOWER(CONVERT(nvarchar(36), NEWID())) + N'.bak';",
+  "SET @q = N'SELECT f.file_id, f.type_desc, f.name FROM ' + QUOTENAME(@source) + N'.sys.database_files f'; INSERT @files EXEC (@q);",
+  `IF NOT EXISTS (SELECT 1 FROM @files) OR EXISTS (SELECT 1 FROM @files WHERE kind NOT IN (N'ROWS', N'LOG')) ${refusal(CLONE, "the source has files other than data and log files")}`,
+  "SELECT @moves = STRING_AGG(CAST(N'MOVE N' + @t + REPLACE(name, @t, @t + @t) + @t + N' TO N' + @t + REPLACE(CASE WHEN kind = N'LOG' THEN @log + @copy + N'_' + CAST(id AS nvarchar(10)) + N'.ldf' WHEN id = 1 THEN @data + @copy + N'.mdf' ELSE @data + @copy + N'_' + CAST(id AS nvarchar(10)) + N'.ndf' END, @t, @t + @t) + @t AS nvarchar(max)), N', ') FROM @files;",
+  "BEGIN TRY",
+  "BACKUP DATABASE @source TO DISK = @bak WITH COPY_ONLY, INIT, FORMAT;",
+  "SET @q = N'RESTORE DATABASE ' + QUOTENAME(@copy) + N' FROM DISK = N' + @t + REPLACE(@bak, @t, @t + @t) + @t + N' WITH ' + @moves + N', RECOVERY;'; EXEC (@q);",
+  "END TRY BEGIN CATCH BEGIN TRY EXEC master.sys.xp_delete_file 0, @bak; END TRY BEGIN CATCH END CATCH; THROW; END CATCH;",
+  "SET @q = N'ALTER AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO ' + QUOTENAME(@owner) + N';'; EXEC (@q);",
+  `SET @clone = N'wts-clone:v1:' + CONVERT(nvarchar(200), @sid, 1) + N':' + @source;`,
+  `SET @q = N'USE ' + QUOTENAME(@copy) + N'; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${MARKER_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${MARKER_NAME}''; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${CLONE_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${CLONE_NAME}''; EXEC sys.sp_addextendedproperty @name = N''${CLONE_NAME}'', @value = @c; EXEC sys.sp_addextendedproperty @name = N''${MARKER_NAME}'', @value = @m;'; EXEC sys.sp_executesql @q, N'@m nvarchar(4000), @c nvarchar(400)', @m = @marker, @c = @clone;`,
+  "SET @q = N'USE ' + QUOTENAME(@copy) + N'; ' + CASE WHEN @u IS NULL THEN N'' ELSE N'DROP USER ' + QUOTENAME(@u) + N'; ' END + N'CREATE USER ' + QUOTENAME(@caller) + N' FOR LOGIN ' + QUOTENAME(@caller) + N' WITH DEFAULT_SCHEMA = [dbo]; ALTER ROLE [db_datareader] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_datawriter] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_ddladmin] ADD MEMBER ' + QUOTENAME(@caller) + N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' + QUOTENAME(@caller) + N';'; EXEC (@q);",
+  "BEGIN TRY EXEC master.sys.xp_delete_file 0, @bak; END TRY BEGIN CATCH END CATCH;",
+  "SELECT N'wts|' + @bak + N'|1|.'; RETURN 0; END",
+].join(" ");
+
+/**
+ * wts_drop_v1 (7p): drops `@db` only when it is a copy wts_clone_v1 made for the calling login (its
+ * clone record names the caller's SID) and its marker is still exactly `@marker`, never the source
+ * setup recorded for any login, a system database or a database snapshot. `@force` closes other
+ * sessions first (SINGLE_USER), as postgres's WITH (FORCE).
+ */
+export const DROP_PROC = [
+  `CREATE PROCEDURE [dbo].[${DROP}] @db nvarchar(256), @marker nvarchar(4000), @force bit AS BEGIN`,
+  "SET NOCOUNT ON; SET XACT_ABORT ON;",
+  "DECLARE @caller sysname = ORIGINAL_LOGIN(); DECLARE @sid varbinary(85) = SUSER_SID(ORIGINAL_LOGIN()); DECLARE @o nvarchar(4000); DECLARE @c nvarchar(400); DECLARE @p nvarchar(400); DECLARE @q nvarchar(max);",
+  `IF ${plainName("@db")} OR @marker IS NULL ${refusal(DROP, "not a plain database name")}`,
+  SESSION_CHECK(DROP),
+  `IF EXISTS (SELECT 1 FROM sys.extended_properties e WHERE e.class = 4 AND e.name = N'${SOURCE_NAME}' AND CAST(e.value AS nvarchar(256)) = @db) ${refusal(DROP, "it is a source database")}`,
+  `IF NOT EXISTS (SELECT 1 FROM sys.databases d WHERE d.name = @db AND d.database_id > 4 AND d.name NOT IN ${SYSTEM} AND d.state = 0 AND d.source_database_id IS NULL) ${refusal(DROP, "not an online user database")}`,
+  `SET @q = N'SELECT @o = CAST(e.value AS nvarchar(4000)) FROM ' + QUOTENAME(@db) + N'.sys.extended_properties e WHERE e.class = 0 AND e.name = N''${MARKER_NAME}''; SELECT @c = CAST(e.value AS nvarchar(400)) FROM ' + QUOTENAME(@db) + N'.sys.extended_properties e WHERE e.class = 0 AND e.name = N''${CLONE_NAME}'''; EXEC sys.sp_executesql @q, N'@o nvarchar(4000) OUTPUT, @c nvarchar(400) OUTPUT', @o = @o OUTPUT, @c = @c OUTPUT;`,
+  "SET @p = N'wts-clone:v1:' + CONVERT(nvarchar(200), @sid, 1) + N':';",
+  `IF @c IS NULL OR LEFT(@c, LEN(@p)) ${BIN} <> @p ${BIN} ${refusal(DROP, "not a copy wts made for this login")}`,
+  `IF @o IS NULL OR @o ${BIN} <> @marker ${BIN} BEGIN RAISERROR(N'wts: the marker of the database changed after it was checked; nothing was dropped', 16, 1); RETURN 1; END;`,
+  "IF @force = 1 BEGIN SET @q = N'ALTER DATABASE ' + QUOTENAME(@db) + N' SET SINGLE_USER WITH ROLLBACK IMMEDIATE;'; EXEC (@q); END;",
+  "SET @q = N'DROP DATABASE ' + QUOTENAME(@db) + N';'; EXEC (@q); RETURN 0; END",
+].join(" ");
+
+const hash = (text: string) => crypto.createHash("sha256").update(Buffer.from(text, "utf16le")).digest("hex").toUpperCase();
+/** SHA-256 of each procedure's text as the server stores it (UTF-16LE), as HASHBYTES(N'SHA2_256', OBJECT_DEFINITION(...)) style 2 gives it. */
+export const CLONE_HASH = hash(CLONE_PROC);
+export const DROP_HASH = hash(DROP_PROC);
+/** Server rights the signer login may hold: CONTROL SERVER (BACKUP, RESTORE, CREATE USER and DROP in any database) and the CONNECT SQL the server adds. */
+const SIGNER_RIGHTS = ["G:CONTROL SERVER", "G:CONNECT SQL"];
+
+// ---- wts db setup (8b4, G8, decisions 7n and 7p) -----------------------------------------------
 
 /** The read-only queries setup runs as the superuser (in master), and the statements it may run (G8 rule 3). */
 export const setupSql = {
@@ -363,8 +426,8 @@ export const setupSql = {
     ].join("\n"),
   /**
    * The login, or no first row: disabled|default database|default language|password hash|server
-   * roles|CREATE ANY DATABASE granted|the login marker on its user in master. Then, in the source:
-   * the user mapped to the login|principals of that name not mapped to it|roles of the mapped user.
+   * roles|server rights other than CONNECT SQL|the login marker|the recorded source (both on its user
+   * in master). Then, in the source: the user mapped to the login, or "".
    */
   role: (role: string, source: string) =>
     [
@@ -374,103 +437,81 @@ export const setupSql = {
         "COALESCE(l.default_language_name, N'')",
         "COALESCE(CONVERT(nvarchar(max), l.password_hash, 1), N'')",
         list("r.name", "FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = sp.principal_id"),
-        n("(SELECT COUNT(*) FROM sys.server_permissions p WHERE p.grantee_principal_id = sp.principal_id AND p.class = 100 AND p.permission_name = N'CREATE ANY DATABASE' AND p.state = N'G')"),
-        `COALESCE((SELECT CAST(e.value AS nvarchar(4000)) FROM sys.database_principals u JOIN sys.extended_properties e ON e.class = 4 AND e.major_id = u.principal_id AND e.name = N'${ROLE_MARKER_NAME}' WHERE u.sid = sp.sid AND u.name = sp.name), N'')`,
+        list("p.permission_name", "FROM sys.server_permissions p WHERE p.grantee_principal_id = sp.principal_id AND p.state IN (N'G', N'W') AND p.permission_name <> N'CONNECT SQL'"),
+        ...[ROLE_MARKER_NAME, SOURCE_NAME].map(
+          (name) => `COALESCE((SELECT CAST(e.value AS nvarchar(4000)) FROM sys.database_principals u JOIN sys.extended_properties e ON e.class = 4 AND e.major_id = u.principal_id AND e.name = N'${name}' WHERE u.sid = sp.sid AND u.name = sp.name), N'')`,
+        ),
       )} FROM sys.server_principals sp LEFT JOIN sys.sql_logins l ON l.principal_id = sp.principal_id WHERE sp.name = ${literal(role)};`,
       `USE ${ident(source)};`,
-      `${row(
-        `COALESCE((SELECT u.name FROM sys.database_principals u WHERE u.sid = SUSER_SID(${literal(role)})), N'')`,
-        n(`(SELECT COUNT(*) FROM sys.database_principals u WHERE u.name = ${literal(role)} AND (SUSER_SID(${literal(role)}) IS NULL OR u.sid IS NULL OR u.sid <> SUSER_SID(${literal(role)})))`),
-        list("r.name", `FROM sys.database_role_members m JOIN sys.database_principals u ON u.principal_id = m.member_principal_id JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE u.sid = SUSER_SID(${literal(role)})`),
-      )};`,
+      `${row(`COALESCE((SELECT u.name FROM sys.database_principals u WHERE u.sid = SUSER_SID(${literal(role)})), N'')`)};`,
     ].join("\n"),
+  /**
+   * The procedures' state (7p), run in master: for wts_clone_v1 then wts_drop_v1, exists|SHA-256 of
+   * its text|signed by the certificate; then the certificate's private key (NA = removed, "" = no
+   * certificate)|the signer's type when made from that certificate|logins named like the signer|the
+   * signer's server rights|its server roles|EXECUTE on each procedure granted to the role's user.
+   */
+  procs: (role: string) => {
+    const id = (p: string) => `OBJECT_ID(N'dbo.${p}', N'P')`;
+    const proc = (p: string) => [
+      n(`CASE WHEN ${id(p)} IS NULL THEN 0 ELSE 1 END`),
+      `COALESCE(CONVERT(nvarchar(max), HASHBYTES(N'SHA2_256', OBJECT_DEFINITION(${id(p)})), 2), N'')`,
+      n(`COALESCE(IS_OBJECTSIGNED(N'OBJECT', ${id(p)}, N'certificate', (SELECT c.thumbprint FROM sys.certificates c WHERE c.name = N'${CERT}')), 0)`),
+    ];
+    const granted = (p: string) =>
+      n(`(SELECT COUNT(*) FROM sys.database_permissions p JOIN sys.database_principals u ON u.principal_id = p.grantee_principal_id WHERE p.class = 1 AND p.major_id = ${id(p)} AND p.permission_name = N'EXECUTE' AND p.state = N'G' AND u.sid = SUSER_SID(${literal(role)}))`);
+    return `${row(
+      ...proc(CLONE),
+      ...proc(DROP),
+      `COALESCE((SELECT CAST(c.pvt_key_encryption_type AS nvarchar(10)) FROM sys.certificates c WHERE c.name = N'${CERT}'), N'')`,
+      `COALESCE((SELECT CAST(p.type AS nvarchar(10)) FROM sys.server_principals p JOIN sys.certificates c ON c.sid = p.sid WHERE p.name = N'${SIGNER}' AND c.name = N'${CERT}'), N'')`,
+      n(`(SELECT COUNT(*) FROM sys.server_principals p WHERE p.name = N'${SIGNER}')`),
+      list(`p.state${COLLATE} + N':' + p.permission_name${COLLATE}`, `FROM sys.server_permissions p JOIN sys.server_principals s ON s.principal_id = p.grantee_principal_id WHERE s.name = N'${SIGNER}'`),
+      list("r.name", `FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals s ON s.principal_id = m.member_principal_id WHERE s.name = N'${SIGNER}'`),
+      granted(CLONE),
+      granted(DROP),
+    )};`;
+  },
 
   /**
-   * The login, its user in master and the login marker on that user in one transaction (7n). Only
-   * a sysadmin, or a principal with ALTER on that user in master, can set it, so a login without it
-   * was not made by setup. The password goes inside the statement over the connection (7i).
+   * The login, its user in master, the login marker (7n) and the recorded source (7p) on that user,
+   * in one transaction. Only a sysadmin, or a principal with ALTER on that user in master, can set
+   * them, so the login cannot change its own source. The password goes inside the statement over the
+   * connection (7i). No server right, no user in the source: the procedures do the copying (7p).
    */
-  createLogin: (role: string, password: string) =>
+  createLogin: (role: string, password: string, source: string) =>
     [
       "BEGIN TRANSACTION;",
       `CREATE LOGIN ${ident(role)} WITH PASSWORD = ${literal(password)}, DEFAULT_DATABASE = [master], DEFAULT_LANGUAGE = [us_english], CHECK_EXPIRATION = OFF, CHECK_POLICY = ON;`,
       `CREATE USER ${ident(role)} FOR LOGIN ${ident(role)};`,
       `EXEC sys.sp_addextendedproperty @name = N'${ROLE_MARKER_NAME}', @value = ${literal(roleMarker(role))}, @level0type = N'USER', @level0name = ${literal(role)};`,
+      setupSql.recordSource(role, source),
       "COMMIT TRANSACTION;",
     ].join("\n"),
+  recordSource: (role: string, source: string) => `EXEC sys.sp_addextendedproperty @name = N'${SOURCE_NAME}', @value = ${literal(source)}, @level0type = N'USER', @level0name = ${literal(role)};`,
   enable: (role: string) => `ALTER LOGIN ${ident(role)} ENABLE;`,
   alignDefaults: (role: string) => `ALTER LOGIN ${ident(role)} WITH DEFAULT_DATABASE = [master], DEFAULT_LANGUAGE = [us_english];`,
   alignPassword: (role: string, password: string) => `ALTER LOGIN ${ident(role)} WITH PASSWORD = ${literal(password)};`,
-  grantCreateAny: (role: string) => `GRANT CREATE ANY DATABASE TO ${ident(role)};`,
-  createUser: (role: string, source: string) => [`USE ${ident(source)};`, `CREATE USER ${ident(role)} FOR LOGIN ${ident(role)};`].join("\n"),
-  grantBackup: (role: string, source: string) => [`USE ${ident(source)};`, `ALTER ROLE [db_backupoperator] ADD MEMBER ${ident(role)};`].join("\n"),
-
   /**
-   * The adopt procedure's state (7o), run in master: procedure exists|SHA-256 of its text|signed by
-   * the certificate|the certificate's private key (NA = removed, "" = no certificate)|the signer's
-   * type when made from that certificate|logins named like the signer|the signer's server rights|its
-   * server roles|EXECUTE granted to the role's user.
+   * Decision 7p, in one transaction: the certificate (its key protected by a password used only in
+   * this statement), both procedures, their signatures, the private key removed (nothing else can
+   * ever be signed with it), the login made from the certificate (it cannot log in) and its one right.
    */
-  adopt: (role: string) =>
-    `${row(
-      n(`CASE WHEN OBJECT_ID(N'dbo.${ADOPT}', N'P') IS NULL THEN 0 ELSE 1 END`),
-      `COALESCE(CONVERT(nvarchar(max), HASHBYTES(N'SHA2_256', OBJECT_DEFINITION(OBJECT_ID(N'dbo.${ADOPT}', N'P'))), 2), N'')`,
-      n(`COALESCE(IS_OBJECTSIGNED(N'OBJECT', OBJECT_ID(N'dbo.${ADOPT}', N'P'), N'certificate', (SELECT c.thumbprint FROM sys.certificates c WHERE c.name = N'${ADOPT}')), 0)`),
-      `COALESCE((SELECT CAST(c.pvt_key_encryption_type AS nvarchar(10)) FROM sys.certificates c WHERE c.name = N'${ADOPT}'), N'')`,
-      `COALESCE((SELECT CAST(p.type AS nvarchar(10)) FROM sys.server_principals p JOIN sys.certificates c ON c.sid = p.sid WHERE p.name = N'${ADOPT_SIGNER}' AND c.name = N'${ADOPT}'), N'')`,
-      n(`(SELECT COUNT(*) FROM sys.server_principals p WHERE p.name = N'${ADOPT_SIGNER}')`),
-      list(`p.state${COLLATE} + N':' + p.permission_name${COLLATE}`, `FROM sys.server_permissions p JOIN sys.server_principals s ON s.principal_id = p.grantee_principal_id WHERE s.name = N'${ADOPT_SIGNER}'`),
-      list("r.name", `FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals s ON s.principal_id = m.member_principal_id WHERE s.name = N'${ADOPT_SIGNER}'`),
-      n(`(SELECT COUNT(*) FROM sys.database_permissions p JOIN sys.database_principals u ON u.principal_id = p.grantee_principal_id WHERE p.class = 1 AND p.major_id = OBJECT_ID(N'dbo.${ADOPT}', N'P') AND p.permission_name = N'EXECUTE' AND p.state = N'G' AND u.sid = SUSER_SID(${literal(role)}))`),
-    )};`,
-  /**
-   * Decision 7o, in one transaction: the certificate (its key protected by a password used only in
-   * this statement), the procedure, its signature, the private key removed (nothing else can ever
-   * be signed with it), the login made from the certificate (it cannot log in) and its one right.
-   */
-  createAdopt: (certPassword: string) =>
+  createProcs: (certPassword: string) =>
     [
       "BEGIN TRANSACTION;",
-      `CREATE CERTIFICATE [${ADOPT}] ENCRYPTION BY PASSWORD = ${literal(certPassword)} WITH SUBJECT = N'wts db setup: adopt a restored copy (decision 7o)', EXPIRY_DATE = N'99991231';`,
-      `EXEC (${literal(ADOPT_PROC)});`,
-      `ADD SIGNATURE TO [dbo].[${ADOPT}] BY CERTIFICATE [${ADOPT}] WITH PASSWORD = ${literal(certPassword)};`,
-      `ALTER CERTIFICATE [${ADOPT}] REMOVE PRIVATE KEY;`,
-      `CREATE LOGIN [${ADOPT_SIGNER}] FROM CERTIFICATE [${ADOPT}];`,
-      `GRANT CONTROL SERVER TO [${ADOPT_SIGNER}];`,
+      `CREATE CERTIFICATE [${CERT}] ENCRYPTION BY PASSWORD = ${literal(certPassword)} WITH SUBJECT = N'wts db setup: clone and drop copies (decision 7p)', EXPIRY_DATE = N'99991231';`,
+      `EXEC (${literal(CLONE_PROC)});`,
+      `EXEC (${literal(DROP_PROC)});`,
+      `ADD SIGNATURE TO [dbo].[${CLONE}] BY CERTIFICATE [${CERT}] WITH PASSWORD = ${literal(certPassword)};`,
+      `ADD SIGNATURE TO [dbo].[${DROP}] BY CERTIFICATE [${CERT}] WITH PASSWORD = ${literal(certPassword)};`,
+      `ALTER CERTIFICATE [${CERT}] REMOVE PRIVATE KEY;`,
+      `CREATE LOGIN [${SIGNER}] FROM CERTIFICATE [${CERT}];`,
+      `GRANT CONTROL SERVER TO [${SIGNER}];`,
       "COMMIT TRANSACTION;",
     ].join("\n"),
-  grantAdopt: (role: string) => `GRANT EXECUTE ON OBJECT::[dbo].[${ADOPT}] TO ${ident(role)};`,
+  grantExecute: (proc: string, role: string) => `GRANT EXECUTE ON OBJECT::[dbo].[${proc}] TO ${ident(role)};`,
 };
-
-/**
- * Decision 7o: the adopt procedure, one line of printable ASCII (sent as one N'' literal, so no line
- * can start with GO). It makes the caller dbo of a database the caller restored (owner in
- * sys.databases) and refuses everything else: a name that is not a plain database name, a session
- * that runs as another login, a system database, a database the caller does not own, a database with
- * database DDL triggers (they would run with the signature's rights). Signed by a certificate whose
- * private key is removed after signing; the login made from that certificate holds CONTROL SERVER
- * (TAKE OWNERSHIP of a database needs CONTROL on it). Setup compares its text by hash.
- */
-export const ADOPT_PROC = [
-  `CREATE PROCEDURE [dbo].[${ADOPT}] @db nvarchar(256) AS BEGIN`,
-  "SET NOCOUNT ON; SET XACT_ABORT ON;",
-  "DECLARE @caller sysname = ORIGINAL_LOGIN(); DECLARE @sid varbinary(85) = SUSER_SID(ORIGINAL_LOGIN()); DECLARE @u sysname; DECLARE @n int; DECLARE @q nvarchar(max);",
-  `IF @db IS NULL OR LEN(@db) = 0 OR LEN(@db) > 128 OR @db COLLATE Latin1_General_100_BIN2 LIKE N'%[^A-Za-z0-9_$.-]%' BEGIN RAISERROR(N'${ADOPT}: refused: not a plain database name', 16, 1); RETURN 1; END;`,
-  `IF @caller IS NULL OR @sid IS NULL OR SUSER_SNAME() <> @caller BEGIN RAISERROR(N'${ADOPT}: refused: the session does not run as the login that connected', 16, 1); RETURN 1; END;`,
-  `IF NOT EXISTS (SELECT 1 FROM sys.databases d WHERE d.name = @db AND d.database_id > 4 AND d.name NOT IN (N'master', N'model', N'msdb', N'tempdb') AND d.state = 0 AND d.owner_sid = @sid) BEGIN RAISERROR(N'${ADOPT}: refused: not an online database that the caller restored (system databases never)', 16, 1); RETURN 1; END;`,
-  "SET @q = N'SELECT @n = COUNT(*) FROM ' + QUOTENAME(@db) + N'.sys.triggers WHERE parent_class = 0'; EXEC sys.sp_executesql @q, N'@n int OUTPUT', @n = @n OUTPUT;",
-  `IF @n <> 0 BEGIN RAISERROR(N'${ADOPT}: refused: the database has database DDL triggers', 16, 1); RETURN 1; END;`,
-  "SET @q = N'SELECT @u = name FROM ' + QUOTENAME(@db) + N'.sys.database_principals WHERE sid = @s'; EXEC sys.sp_executesql @q, N'@u sysname OUTPUT, @s varbinary(85)', @u = @u OUTPUT, @s = @sid;",
-  "IF @u = N'dbo' RETURN 0;",
-  "BEGIN TRANSACTION;",
-  "IF @u IS NOT NULL BEGIN SET @q = N'USE ' + QUOTENAME(@db) + N'; DROP USER ' + QUOTENAME(@u) + N';'; EXEC (@q); END;",
-  "SET @q = N'ALTER AUTHORIZATION ON DATABASE::' + QUOTENAME(@db) + N' TO ' + QUOTENAME(@caller) + N';'; EXEC (@q);",
-  "COMMIT TRANSACTION; RETURN 0; END",
-].join(" ");
-/** SHA-256 of the procedure text as the server stores it (UTF-16LE), as HASHBYTES(N'SHA2_256', OBJECT_DEFINITION(...)) style 2 gives it. */
-export const ADOPT_HASH = crypto.createHash("sha256").update(Buffer.from(ADOPT_PROC, "utf16le")).digest("hex").toUpperCase();
-/** Server rights the signer login may hold: CONTROL SERVER (for TAKE OWNERSHIP) and the CONNECT SQL the server may add. */
-const SIGNER_RIGHTS = ["G:CONTROL SERVER", "G:CONNECT SQL"];
 
 interface MsLogin {
   disabled: boolean;
@@ -478,8 +519,28 @@ interface MsLogin {
   defaultLanguage: string;
   hash: string;
   serverRoles: string[];
-  createAny: boolean;
+  /** Server rights other than CONNECT SQL. */
+  serverRights: string[];
   marker: string;
+  /** The source recorded on its user in master, or "". */
+  source: string;
+}
+
+interface MsProc {
+  exists: boolean;
+  hash: string;
+  signed: boolean;
+  granted: boolean;
+}
+
+interface MsProcs {
+  clone: MsProc;
+  drop: MsProc;
+  key: string;
+  signerType: string;
+  signers: number;
+  signerRights: string[];
+  signerRoles: string[];
 }
 
 interface MsSetupState {
@@ -490,26 +551,11 @@ interface MsSetupState {
   login: MsLogin | null;
   /** The user mapped to the login in the source, or "". */
   mapped: string;
-  /** Principals in the source named like the role that are not mapped to its login. */
-  nameTaken: number;
-  mappedRoles: string[];
-  adopt: MsAdopt;
+  procs: MsProcs;
 }
 
-interface MsAdopt {
-  proc: boolean;
-  hash: string;
-  signed: boolean;
-  key: string;
-  signerType: string;
-  signers: number;
-  signerRights: string[];
-  signerRoles: string[];
-  granted: boolean;
-}
-
-/** The answers of the three setup queries, checked for shape; throws when the superuser cannot do setup. */
-export function msSetupState(rights: string, facts: string, role: string, adopt: string, suUser: string, source: string): MsSetupState {
+/** The answers of the four setup queries, checked for shape; throws when the superuser cannot do setup. */
+export function msSetupState(rights: string, facts: string, role: string, procs: string, suUser: string, source: string): MsSetupState {
   const bad = (what: string) => new WtsError(`wts db setup: the server gave an answer wts cannot read (${what})`);
   const flag = (v: string | undefined, what: string) => {
     if (v !== "0" && v !== "1") throw bad(what);
@@ -521,7 +567,7 @@ export function msSetupState(rights: string, facts: string, role: string, adopt:
   const [session, login, sysadmin, major] = r[0];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   if (!same(session, suUser) || !same(login, suUser)) throw new WtsError(`wts db setup: the superuser session runs as ${login} (logged in as ${session}), not as ${suUser}`);
-  if (!flag(sysadmin, "rights")) throw new WtsError(`wts db setup: ${suUser} is not a sysadmin; setup needs one for this run (to create the login and grant its rights), and never stores it`);
+  if (!flag(sysadmin, "rights")) throw new WtsError(`wts db setup: ${suUser} is not a sysadmin; setup needs one for this run (to create the login and the procedures), and never stores it`);
   if (!/^\d+$/.test(major) || Number(major) < MIN_MAJOR) throw new WtsError(`wts db setup: SQL Server ${major} is older than 2019 (15), which wts needs for the server's default backup path`);
   const f = rows(facts);
   if (f.length === 0) throw new WtsError(`wts db setup: source database ${source} not found on the server`);
@@ -530,18 +576,19 @@ export function msSetupState(rights: string, facts: string, role: string, adopt:
   let lg: MsLogin | null = null;
   let src: string[];
   if (g.length === 2) {
-    if (g[0].length !== 7 || !/^\d+$/.test(g[0][5])) throw bad("login");
-    const [disabled, defaultDb, defaultLanguage, hash, roles, createAny, marker] = g[0];
-    lg = { disabled: flag(disabled, "login"), defaultDb, defaultLanguage, hash, serverRoles: items(roles), createAny: createAny !== "0", marker };
+    if (g[0].length !== 8) throw bad("login");
+    const [disabled, defaultDb, defaultLanguage, pwHash, roles, srvRights, marker, recorded] = g[0];
+    lg = { disabled: flag(disabled, "login"), defaultDb, defaultLanguage, hash: pwHash, serverRoles: items(roles), serverRights: items(srvRights), marker, source: recorded };
     src = g[1];
   } else if (g.length === 1) src = g[0];
   else throw bad("login");
-  if (src.length !== 3 || !/^\d+$/.test(src[1])) throw bad("login in the source");
-  const a = rows(adopt);
-  if (a.length !== 1 || a[0].length !== 9 || !/^\d+$/.test(a[0][5]) || !/^\d+$/.test(a[0][8])) throw bad("adopt procedure");
-  const [proc, hash, signed, key, signerType, signers, signerRights, signerRoles, granted] = a[0];
-  const ad: MsAdopt = { proc: flag(proc, "adopt procedure"), hash, signed: flag(signed, "adopt procedure"), key, signerType, signers: Number(signers), signerRights: items(signerRights), signerRoles: items(signerRoles), granted: granted !== "0" };
-  return { type: "mssql", owner: f[0][0], fromSysadmin: flag(f[0][1], "facts"), fromRoles: items(f[1][0]), login: lg, mapped: src[0], nameTaken: Number(src[1]), mappedRoles: items(src[2]), adopt: ad };
+  if (src.length !== 1) throw bad("login in the source");
+  const p = rows(procs);
+  if (p.length !== 1 || p[0].length !== 13 || !/^\d+$/.test(p[0][8]) || !/^\d+$/.test(p[0][11]) || !/^\d+$/.test(p[0][12])) throw bad("procedures");
+  const v = p[0];
+  const proc = (i: number, granted: string): MsProc => ({ exists: flag(v[i], "procedures"), hash: v[i + 1], signed: flag(v[i + 2], "procedures"), granted: granted !== "0" });
+  const pr: MsProcs = { clone: proc(0, v[11]), drop: proc(3, v[12]), key: v[6], signerType: v[7], signers: Number(v[8]), signerRights: items(v[9]), signerRoles: items(v[10]) };
+  return { type: "mssql", owner: f[0][0], fromSysadmin: flag(f[0][1], "facts"), fromRoles: items(f[1][0]), login: lg, mapped: src[0], procs: pr };
 }
 
 /** SQL Server 2012+ password hash: 0x0200, a 4-byte salt, SHA-512 of the UTF-16LE password and the salt. */
@@ -560,67 +607,58 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   const steps: SetupStep[] = [];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   const refuse = (why: string) => new WtsError(`wts db setup: login ${role} ${why}; setup never adopts such a login and never revokes anything. Use another login: remove the admin variable (setup then makes wts_${source}) or name another user in it`, 2);
-  const adopt = adoptSteps(s.adopt, role);
+  const procs = procSteps(s.procs, role);
   if (s.login === null) {
-    if (s.nameTaken > 0) throw new WtsError(`wts db setup: a user named ${role} already exists in ${source} and is not mapped to a login wts db setup created, so setup does not use it. Name another user in the admin variable`, 2); // guard:G8.7n
-    steps.push({ status: "created", text: `created login ${role} (and its wts login marker in master)`, sql: setupSql.createLogin(role, req.password) });
-    steps.push({ status: "granted", text: `granted CREATE ANY DATABASE to ${role}`, sql: setupSql.grantCreateAny(role) });
-    steps.push({ status: "created", text: `created user ${role} in ${source}`, sql: setupSql.createUser(role, source) });
-    steps.push({ status: "granted", text: `granted db_backupoperator in ${source} to ${role}`, sql: setupSql.grantBackup(role, source) });
-    return [...steps, ...adopt];
+    steps.push({ status: "created", text: `created login ${role} (its wts login marker and source ${source} in master)`, sql: setupSql.createLogin(role, req.password, source) });
+    return [...steps, ...procs];
   }
   const l = s.login;
   // Decision 7n: only a login setup created is ever changed. The admin variable comes from an
   // environment an agent may write, so it could name any existing login; without the marker it is
   // refused before any statement runs, whatever its rights.
   if (l.marker !== roleMarker(role)) throw new WtsError(`wts db setup: login ${role} already exists and was not created by wts db setup (it has no wts login marker), so setup does not change it. Name a login that does not exist yet in the admin variable, or remove the variable so setup creates wts_${source}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
-  // G8 rule 4: a marked login that could drop or alter the source is reported, never changed or revoked.
+  // G8 rule 4: a marked login that could drop, copy or write files itself is reported, never changed or revoked (7p).
   if (l.serverRoles.length > 0) throw refuse(`is a member of server role ${l.serverRoles.join(", ")}`); // guard:G8.4
   if (same(s.owner, role)) throw refuse(`owns ${source}`); // guard:G8.4
-  const extra = s.mappedRoles.filter((r) => r !== "db_backupoperator");
-  if (extra.length > 0) throw refuse(`is a member of ${extra.join(", ")} in ${source}`); // guard:G8.4
-  if (s.mapped !== "" && !same(s.mapped, role)) throw refuse(`is mapped to user ${s.mapped} in ${source}, not to a user of its own name`);
-  if (s.mapped === "" && s.nameTaken > 0) throw refuse(`has no user in ${source}, and a user named ${role} there belongs to another login`);
+  if (l.serverRights.length > 0) throw refuse(`has the server right ${l.serverRights.join(", ")} (with CREATE ANY DATABASE it could RESTORE or ATTACH any database itself, README 7p)`); // guard:G8.4
+  if (s.mapped !== "") throw refuse(`has user ${s.mapped} in ${source} (db_backupoperator there writes files anywhere the server can, README 7p)`); // guard:G8.4
+  if (l.source !== "" && l.source !== source) throw refuse(`is set up for source ${l.source}; one login copies one source`); // guard:G8.4
 
   const changed: string[] = [];
+  if (l.source === "") steps.push({ status: "aligned", text: `recorded source ${source} for ${role}`, sql: setupSql.recordSource(role, source) }), changed.push("source");
   if (l.disabled) steps.push({ status: "aligned", text: `enabled login ${role}`, sql: setupSql.enable(role) }), changed.push("enabled");
   if (!same(l.defaultDb, "master") || !same(l.defaultLanguage, "us_english")) steps.push({ status: "aligned", text: `aligned login ${role}: default database master, language us_english`, sql: setupSql.alignDefaults(role) }), changed.push("defaults");
   if (!mssqlHashMatches(l.hash, req.password)) steps.push({ status: "aligned", text: `aligned the password of ${role}`, sql: setupSql.alignPassword(role, req.password) }), changed.push("password");
-  if (changed.length === 0) steps.push({ status: "unchanged", text: `unchanged login ${role} (enabled, default database and language, password)` });
-  steps.push(l.createAny ? { status: "unchanged", text: `unchanged CREATE ANY DATABASE of ${role}` } : { status: "granted", text: `granted CREATE ANY DATABASE to ${role}`, sql: setupSql.grantCreateAny(role) });
-  steps.push(s.mapped !== "" ? { status: "unchanged", text: `unchanged user ${role} in ${source}` } : { status: "created", text: `created user ${role} in ${source}`, sql: setupSql.createUser(role, source) });
-  steps.push(s.mappedRoles.includes("db_backupoperator") ? { status: "unchanged", text: `unchanged db_backupoperator of ${role} in ${source}` } : { status: "granted", text: `granted db_backupoperator in ${source} to ${role}`, sql: setupSql.grantBackup(role, source) });
-  return [...steps, ...adopt];
+  if (changed.length === 0) steps.push({ status: "unchanged", text: `unchanged login ${role} (enabled, default database and language, password, source ${source})` });
+  return [...steps, ...procs];
 }
 
 /**
- * Decision 7o: the adopt procedure is created when none of its three objects exists, left alone
- * when all three are exactly what this version creates, and refused otherwise (before any statement
- * runs): setup never alters, re-signs or drops them; a person checks.
+ * Decision 7p: the procedures are created when none of their objects exists, left alone when all
+ * are exactly what this version creates, and refused otherwise (before any statement runs): setup
+ * never alters, re-signs or drops them; a person checks. Then EXECUTE on each for the role.
  */
-function adoptSteps(a: MsAdopt, role: string): SetupStep[] {
-  const grant: SetupStep = a.granted ? { status: "unchanged", text: `unchanged EXECUTE on ${ADOPT} of ${role}` } : { status: "granted", text: `granted EXECUTE on ${ADOPT} to ${role}`, sql: setupSql.grantAdopt(role) };
-  if (!a.proc && a.key === "" && a.signers === 0) {
+function procSteps(a: MsProcs, role: string): SetupStep[] {
+  const grants = [CLONE, DROP].map((p, i): SetupStep => ((i === 0 ? a.clone : a.drop).granted ? { status: "unchanged", text: `unchanged EXECUTE on ${p} of ${role}` } : { status: "granted", text: `granted EXECUTE on ${p} to ${role}`, sql: setupSql.grantExecute(p, role) }));
+  if (!a.clone.exists && !a.drop.exists && a.key === "" && a.signers === 0) {
     const certPassword = `Aa1-${crypto.randomBytes(24).toString("hex")}`;
-    return [{ status: "created", text: `created procedure master.dbo.${ADOPT}, signed by certificate ${ADOPT} (private key removed) and its login ${ADOPT_SIGNER}`, sql: setupSql.createAdopt(certPassword) }, grant];
+    return [{ status: "created", text: `created procedures master.dbo.${CLONE} and ${DROP}, signed by certificate ${CERT} (private key removed) and its login ${SIGNER}`, sql: setupSql.createProcs(certPassword) }, ...grants];
   }
-  const why = !a.proc
-    ? "the procedure is missing"
-    : a.hash !== ADOPT_HASH
-      ? "its text differs"
-      : !a.signed
-        ? `it is not signed by certificate ${ADOPT}`
-        : a.key !== "NA"
-          ? `certificate ${ADOPT} still has a private key, or is missing`
-          : a.signers !== 1 || a.signerType !== "C"
-            ? `login ${ADOPT_SIGNER} is missing or not the one made from certificate ${ADOPT}`
-            : a.signerRoles.length > 0
-              ? `login ${ADOPT_SIGNER} is in server role ${a.signerRoles.join(", ")}`
-              : !a.signerRights.includes("G:CONTROL SERVER") || a.signerRights.some((r) => !SIGNER_RIGHTS.includes(r))
-                ? `login ${ADOPT_SIGNER} has the server rights ${a.signerRights.join(", ") || "(none)"}`
-                : null;
-  if (why) throw new WtsError(`wts db setup: the adopt procedure in master is not the one this version of wts creates (${why}), so setup does not change it. A person checks procedure master.dbo.${ADOPT}, certificate ${ADOPT} and login ${ADOPT_SIGNER} (README decision 7o)`, 2); // guard:G8.7o
-  return [{ status: "unchanged", text: `unchanged procedure master.dbo.${ADOPT} (same text, signed, no private key, ${ADOPT_SIGNER} holds only CONTROL SERVER)` }, grant];
+  const check = (p: MsProc, name: string, want: string) => (!p.exists ? `procedure ${name} is missing` : p.hash !== want ? `the text of ${name} differs` : !p.signed ? `${name} is not signed by certificate ${CERT}` : null);
+  const why =
+    check(a.clone, CLONE, CLONE_HASH) ??
+    check(a.drop, DROP, DROP_HASH) ??
+    (a.key !== "NA"
+      ? `certificate ${CERT} still has a private key, or is missing`
+      : a.signers !== 1 || a.signerType !== "C"
+        ? `login ${SIGNER} is missing or not the one made from certificate ${CERT}`
+        : a.signerRoles.length > 0
+          ? `login ${SIGNER} is in server role ${a.signerRoles.join(", ")}`
+          : !a.signerRights.includes("G:CONTROL SERVER") || a.signerRights.some((r) => !SIGNER_RIGHTS.includes(r))
+            ? `login ${SIGNER} has the server rights ${a.signerRights.join(", ") || "(none)"}`
+            : null);
+  if (why) throw new WtsError(`wts db setup: the wts procedures in master are not the ones this version of wts creates (${why}), so setup does not change them. A person checks procedures master.dbo.${CLONE} and ${DROP}, certificate ${CERT} and login ${SIGNER} (README decision 7p)`, 2); // guard:G8.7p
+  return [{ status: "unchanged", text: `unchanged procedures master.dbo.${CLONE} and ${DROP} (same text, signed, no private key, ${SIGNER} holds only CONTROL SERVER)` }, ...grants];
 }
 
 /** 8b7: the `from` login can drop the source outside wts; read-only. */
@@ -638,26 +676,22 @@ export function msPrintSql(req: Omit<SetupRequest, "password">): string[] {
     setupSql.rights(),
     setupSql.facts(source, req.fromUser),
     setupSql.role(role, source),
-    `-- when login ${role} does not exist (created with its wts login marker, in one transaction):`,
-    setupSql.createLogin(role, pw),
-    `-- when it exists, carries the wts login marker and is disabled (a login without the marker, in a server role, owning ${source} or in another role there is refused, never changed):`,
+    setupSql.procs(role),
+    `-- when login ${role} does not exist (created with its wts login marker and source, in one transaction; no server right, no user in ${source}):`,
+    setupSql.createLogin(role, pw, source),
+    `-- when it exists and carries the wts login marker but no recorded source (a login without the marker, in a server role, with a server right, owning ${source}, with a user there or set up for another source is refused, never changed):`,
+    setupSql.recordSource(role, source),
+    "-- when it is disabled:",
     setupSql.enable(role),
     "-- when its default database or language is not master / us_english:",
     setupSql.alignDefaults(role),
     "-- when its password is not the one in the admin variable (or the generated one):",
     setupSql.alignPassword(role, pw),
+    `-- when none of procedures ${CLONE} and ${DROP}, certificate ${CERT} and login ${SIGNER} exists (all exactly as below: unchanged; anything else: refused, never changed):`,
+    setupSql.createProcs("<one-time password, generated, used only in this statement>"),
     "-- when not granted yet:",
-    setupSql.grantCreateAny(role),
-    `-- when it has no user in ${source}:`,
-    setupSql.createUser(role, source),
-    `-- when that user is not in db_backupoperator:`,
-    setupSql.grantBackup(role, source),
-    `-- read-only: the adopt procedure (decision 7o):`,
-    setupSql.adopt(role),
-    `-- when none of procedure ${ADOPT}, certificate ${ADOPT} and login ${ADOPT_SIGNER} exists (all three exactly as below: unchanged; anything else: refused, never changed):`,
-    setupSql.createAdopt("<one-time password, generated, used only in this statement>"),
-    "-- when not granted yet:",
-    setupSql.grantAdopt(role),
+    setupSql.grantExecute(CLONE, role),
+    setupSql.grantExecute(DROP, role),
     `-- then, as ${role} (the same probe create runs); it must say "cannot drop":`,
     sql.probe(source),
   ];

@@ -37,8 +37,9 @@ export interface Dialect {
   /** Local server names besides localhost, 127.0.0.1 and ::1 (e.g. mssql "." and "(local)"). */
   localHosts: readonly string[];
   /**
-   * The snapshot creates the database itself (mssql RESTORE): the driver then skips createDatabase
-   * and writes the marker after the snapshot instead of before it (README 2c, 6c).
+   * The snapshot creates the database itself (mssql RESTORE, inside the clone procedure): the driver
+   * then skips createDatabase and writeMarker and passes the marker to the snapshot, which writes it
+   * (README 2c, 6c, 7p).
    */
   createsBySnapshot?: boolean;
   /** Parse a connection string of this type. Throws on one it cannot read (the message must not carry the string). */
@@ -54,8 +55,11 @@ export interface Dialect {
   writeMarker(conn: Conn, database: string, marker: string): Promise<void>;
   /** The marker text, or null when the database has none. */
   readMarker(conn: Conn, database: string): Promise<string | null>;
-  /** Copy `source` into the existing, empty `database`. Progress lines go to `log`. */
-  snapshot(conn: Conn, source: string, database: string, timeoutSec: number, log: (line: string) => void): Promise<void>;
+  /**
+   * Copy `source` into the existing, empty `database`; with createsBySnapshot, create `database`
+   * and write `marker` into it. Progress lines go to `log`.
+   */
+  snapshot(conn: Conn, source: string, database: string, timeoutSec: number, log: (line: string) => void, marker?: string): Promise<void>;
   /** `marker`: the marker text the driver just checked (G3); a dialect that can drops only while it is unchanged (mssql: one batch). */
   dropDatabase(conn: Conn, database: string, opts: { force: boolean; marker?: string }): Promise<void>;
   /** What `wts db setup` needs of this type (8b); a type without it cannot be set up yet. */

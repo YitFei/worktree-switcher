@@ -61,15 +61,14 @@ export const databaseDriver: ResourceDriver = {
     console.error(`creating ${name} for ${path.basename(ctx.current)}: ${d.type} snapshot ${from.database} -> ${database}${res.docker ? ` (docker ${res.docker})` : ""}`);
     try {
       // 2c-2e.
-      // mssql (createsBySnapshot): RESTORE creates the database, so the marker follows the snapshot (6c).
+      // mssql (createsBySnapshot): the clone procedure creates the database and writes the marker (6c, 7p).
       const marker = { wts: storeId, worktree: ctx.current, database, source: from.database };
-      const mark = () => d.writeMarker(conn, database, formatMarker({ ...marker, created: rec.createdAt }));
+      const text = formatMarker({ ...marker, created: rec.createdAt });
       if (!d.createsBySnapshot) {
         await d.createDatabase(conn, database);
-        await mark();
+        await d.writeMarker(conn, database, text);
       }
-      await d.snapshot(conn, from.database, database, res.timeoutSec, (line) => console.error(`  ${name}| ${redact(line, secrets)}`));
-      if (d.createsBySnapshot) await mark();
+      await d.snapshot(conn, from.database, database, res.timeoutSec, (line) => console.error(`  ${name}| ${redact(line, secrets)}`), d.createsBySnapshot ? text : undefined);
       const back = markerRefusal(await d.readMarker(conn, database), marker);
       if (back) throw new Error(`the marker read back from ${database} does not match: ${back}`);
     } catch (e) {

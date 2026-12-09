@@ -3,8 +3,9 @@
 // wts_app with `wts db setup`.
 //   - quoting payloads through literal() on the real server, with sqlcmd -x; without -x a $(var)
 //     payload changes (the test can say no)
-//   - the marker: written twice (update path), read back byte for byte; the drop batch refuses a
-//     marker changed after the check, and drops when it is unchanged
+//   - the clone (7p): the signed procedure writes the marker over any the source carries, read back
+//     byte for byte; the drop procedure refuses a marker changed after the check, and drops when it
+//     is unchanged
 //   - the G1 probe: wts_app passes; sa, the source owner, a db_owner member, a login with IMPERSONATE
 //     on another login and one with ALTER ANY DATABASE are each refused with their reason
 //   - isolation: a login's default language and database do not reach wts's session; the
@@ -69,17 +70,21 @@ test("quoting can say no: without -x, sqlcmd replaces a $(var) payload inside a 
   assert.deepEqual(rows(out), [["wts_app"]], "the payload was substituted: -x is what keeps it text");
 });
 
-test("marker: written twice (the update path), read back byte for byte, and the drop batch checks it again", { skip }, async () => {
+test("7p clone: the marker written by the signed procedure (over any the source carries), read back byte for byte; the drop procedure checks it again", { skip }, async () => {
   const c = conn("WTS_MS_DB_URL");
-  await q(c, "master", `CREATE DATABASE [${MK}];`); // the restricted login may create databases (CREATE ANY DATABASE) and owns this one
   const worktree = "/tmp/wt-表'; $(SQLCMDUSER) ]] GO --x";
   const m1 = formatMarker({ wts: "abc", worktree, database: MK, source: "app", created: "2026-12-09T00:00:00.000Z" });
   const m2 = formatMarker({ wts: "abc", worktree: `${worktree}2`, database: MK, source: "app", created: "2026-12-09T00:00:01.000Z" });
-  await mssql.writeMarker(c, MK, m2);
-  await mssql.writeMarker(c, MK, m1);
+  // The source carries a marker and a clone record of its own: the copy must get the new ones (the update path).
+  await sa(`EXEC sys.sp_addextendedproperty @name = N'wts_owner', @value = ${literal(m2)}; EXEC sys.sp_addextendedproperty @name = N'wts_clone', @value = N'wts-clone:v1:0x00:app';`, "app");
+  try {
+    await mssql.snapshot(c, "app", MK, 300, () => {}, m1);
+  } finally {
+    await sa("EXEC sys.sp_dropextendedproperty @name = N'wts_owner'; EXEC sys.sp_dropextendedproperty @name = N'wts_clone';", "app");
+  }
   assert.equal(await mssql.readMarker(c, MK), m1);
   assert.equal(JSON.parse(m1.slice("wts-owner:v1:".length)).worktree, worktree);
-  // Changed by someone else between the check and the drop: the batch refuses and the database stays.
+  // Changed by someone else between the check and the drop: the procedure refuses and the database stays.
   await sa(`EXEC sys.sp_updateextendedproperty @name = N'wts_owner', @value = ${literal(m2)};`, MK);
   await assert.rejects(mssql.dropDatabase(c, MK, { force: false, marker: m1 }), /the marker of the database changed after it was checked; nothing was dropped/);
   assert.equal(await mssql.exists(c, MK), true);
