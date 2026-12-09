@@ -34,13 +34,21 @@ expect_fail() {
   ok "$label (exit $code)"
 }
 # source_sum: everything about the source a copy or a drop could change: rows, schema, owner, comment, settings.
+# Each part goes to a file and is checked on its own (set -e does not reach inside the $(...) that
+# calls this, and a pipeline reports only its last command), so a failed or empty read stops the job
+# instead of giving a checksum that the same failure would repeat after the copies (review m1).
 source_sum() {
-  {
-    pg sum DEV_DB_URL
-    asu postgres <<<"SELECT pg_get_userbyid(datdba) || '|' || coalesce(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = 'app';
-SELECT coalesce(string_agg(array_to_string(setconfig, ','), ';'), '') FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = 'app';"
-    PGPASSWORD=$(pg pw WTS_CI_SUPERUSER) pg_dump --schema-only -h localhost -U postgres -d app | grep -Ev '^(--|\\restrict|\\unrestrict)'
-  } | md5sum | cut -d' ' -f1
+  local part="$TMP/sum"
+  pg sum DEV_DB_URL >"$part.rows" || fail "source_sum: reading the rows failed"
+  grep -Eq '^app [1-9][0-9]* [0-9a-f]{32}$' "$part.rows" || fail "source_sum: no rows read"
+  asu postgres >"$part.db" <<<"SELECT pg_get_userbyid(datdba) || '|' || coalesce(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = 'app';
+SELECT coalesce(string_agg(array_to_string(setconfig, ','), ';'), '') FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = 'app';" ||
+    fail "source_sum: reading the database's owner and settings failed"
+  grep -q '^app|' "$part.db" || fail "source_sum: the database's owner was not read"
+  PGPASSWORD=$(pg pw WTS_CI_SUPERUSER) pg_dump --schema-only -h localhost -U postgres -d app >"$part.schema" ||
+    fail "source_sum: pg_dump failed"
+  grep -q '^CREATE TABLE public.items ' "$part.schema" || fail "source_sum: the schema dump has no items table"
+  { cat "$part.rows" "$part.db"; grep -Ev '^(--|\\restrict|\\unrestrict)' "$part.schema"; } | md5sum | cut -d' ' -f1
 }
 
 step "client tools and server"
@@ -72,6 +80,7 @@ CREATE VIEW public.first_items AS SELECT * FROM public.items WHERE id <= 10;
 SQL
 pg sum DEV_DB_URL
 BEFORE=$(source_sum)
+[[ "$BEFORE" =~ ^[0-9a-f]{32}$ ]] || fail "source checksum is empty or malformed"
 echo "source checksum: $BEFORE"
 
 step "fixture repo with one dev server and no wts.json"
@@ -181,6 +190,7 @@ git worktree remove --force "$TMP/w2"
 
 step "the source is unchanged"
 AFTER=$(source_sum)
+[[ "$AFTER" =~ ^[0-9a-f]{32}$ ]] || fail "source checksum is empty or malformed"
 echo "source checksum: $AFTER"
 [ "$AFTER" = "$BEFORE" ] || fail "the source changed"
 wts prune | tee "$TMP/prune3.txt"
