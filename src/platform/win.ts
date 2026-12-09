@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { WtsError } from "../errors.js";
 import type { ProcInfo, Procs } from "../owner.js";
+import { killTreePosix } from "./posix.js";
 
 export interface Snapshot {
   /** port → PID listening on it. */
@@ -142,6 +143,7 @@ ${CWD_SRC}
 
 /** Kill a process and all its descendants. Ignores processes that are already gone. */
 export function killTree(pid: number): void {
+  if (process.platform !== "win32") return killTreePosix(pid); // the database tools on Linux (CI db job)
   try {
     execFileSync("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
   } catch {
