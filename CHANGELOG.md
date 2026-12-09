@@ -6,6 +6,33 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Database snapshots (PostgreSQL, MySQL, SQL Server): a `resources` entry with a `type` gives every
+  worktree its own copy of the dev database, made from `from` before the worktree's services first
+  start and dropped by `wts remove` / `wts prune --yes`. `wts init --db <type>` (or `wts db add <type>`
+  on a repo that has wts.json) writes it, and `wts db setup` creates, once per machine, the restricted
+  role that makes the copies. See the README, "Database snapshots". Guards:
+  - the copy's role cannot drop or alter the source, checked by the server and probed at setup, create and drop (G1);
+  - wts drops only a database it created and recorded itself, never one it found by name (G2);
+  - an ownership marker written into each copy must match the record right before the drop (G3);
+  - hard refusals for the source, system databases and names that do not fit the worktree (G4);
+  - only local servers and local Docker (G5, `allowHosts` to extend);
+  - `wts prune` lists and drops only with `--yes`; `wts remove` touches only its own worktree (G6);
+  - the agent hook against direct drops is a proposal outside this repo (G7);
+  - `wts db setup` changes only a role it created, never drops or revokes, and keeps the superuser connection in memory (G8).
+- `wts db setup [--resource KEY] [--superuser-env NAME] [--print-sql] [--no-save-env]`.
+- `wts prune --forget-refused`: forgets a refused database record after a person checked it.
+- MCP `wts_init` takes the same database fields as `wts init --db`.
+
+### Changed
+- `wts prune` now needs `--yes` to drop anything, for command resources too; without it (or with
+  `--dry-run`) it lists and changes nothing. Scripts that ran `wts prune` must add `--yes`.
+
+### Known limits
+- SQL Server works in docker mode only; PostgreSQL needs 14 or newer; MariaDB and MySQL 9.x are not
+  tested; saving the admin variable works on Windows only.
+- MySQL's restricted user keeps `TRIGGER` and `EVENT` on the source. See the README, "Hardening".
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
