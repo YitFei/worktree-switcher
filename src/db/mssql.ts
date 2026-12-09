@@ -344,7 +344,9 @@ const RECORDED_SOURCE = `SELECT @rec = CAST(e.value AS nvarchar(256)) FROM sys.d
  * name that is taken, and a source with files that are not data or log files. After RESTORE it
  * writes the clone record and the marker on the copy, removes a user of the caller's SID copied from
  * the source, and creates the caller's user: db_datareader, db_datawriter, db_ddladmin and EXECUTE,
- * REFERENCES, VIEW DEFINITION (never dbo or db_owner, which could BACKUP the copy to any path).
+ * REFERENCES, VIEW DEFINITION (never dbo or db_owner, which could BACKUP the copy to any path). The roles
+ * and grants run as the copy's dbo (EXECUTE AS USER, then REVERT): adding a member to a fixed role
+ * needs db_owner, which CONTROL SERVER does not give (verified in CI: Msg 15151).
  * The copy keeps the source's owner (in sys.databases as well as dbo; RESTORE would name the caller), and
  * a caller that owns the source or is dbo there is refused before anything is copied. Last, it deletes its backup file (xp_delete_file) and
  * returns the file's path, so wts can remove it when that did not work.
@@ -377,7 +379,7 @@ export const CLONE_PROC = [
   "SET @q = N'ALTER AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO ' + QUOTENAME(@owner) + N';'; EXEC (@q);",
   `SET @clone = N'wts-clone:v1:' + CONVERT(nvarchar(200), @sid, 1) + N':' + @source;`,
   `SET @q = N'USE ' + QUOTENAME(@copy) + N'; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${MARKER_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${MARKER_NAME}''; IF EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 0 AND name = N''${CLONE_NAME}'') EXEC sys.sp_dropextendedproperty @name = N''${CLONE_NAME}''; EXEC sys.sp_addextendedproperty @name = N''${CLONE_NAME}'', @value = @c; EXEC sys.sp_addextendedproperty @name = N''${MARKER_NAME}'', @value = @m;'; EXEC sys.sp_executesql @q, N'@m nvarchar(4000), @c nvarchar(400)', @m = @marker, @c = @clone;`,
-  "SET @q = N'USE ' + QUOTENAME(@copy) + N'; ' + CASE WHEN @u IS NULL THEN N'' ELSE N'DROP USER ' + QUOTENAME(@u) + N'; ' END + N'CREATE USER ' + QUOTENAME(@caller) + N' FOR LOGIN ' + QUOTENAME(@caller) + N' WITH DEFAULT_SCHEMA = [dbo]; ALTER ROLE [db_datareader] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_datawriter] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_ddladmin] ADD MEMBER ' + QUOTENAME(@caller) + N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' + QUOTENAME(@caller) + N';'; EXEC (@q);",
+  "SET @q = N'USE ' + QUOTENAME(@copy) + N'; ' + CASE WHEN @u IS NULL THEN N'' ELSE N'DROP USER ' + QUOTENAME(@u) + N'; ' END + N'CREATE USER ' + QUOTENAME(@caller) + N' FOR LOGIN ' + QUOTENAME(@caller) + N' WITH DEFAULT_SCHEMA = [dbo]; EXECUTE AS USER = N''dbo''; ALTER ROLE [db_datareader] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_datawriter] ADD MEMBER ' + QUOTENAME(@caller) + N'; ALTER ROLE [db_ddladmin] ADD MEMBER ' + QUOTENAME(@caller) + N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' + QUOTENAME(@caller) + N'; REVERT;'; EXEC (@q);",
   "BEGIN TRY EXEC master.sys.xp_delete_file 0, @bak; END TRY BEGIN CATCH END CATCH;",
   "SELECT N'wts|' + @bak + N'|1|.'; RETURN 0; END",
 ].join(" ");

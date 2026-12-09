@@ -261,7 +261,7 @@ test("7p: a login that cannot run both procedures is refused before anything is 
 });
 
 test("7p: the clone procedure's text is pinned; it takes no path, refuses odd names, other sources, taken copies, and never makes the caller dbo", () => {
-  assert.equal(CLONE_HASH, "CC763C1A2B575C5EA8C3D0564FF45554D539CC5AD3199BCB7A76A3D68307D9E5");
+  assert.equal(CLONE_HASH, "ABA067B817596121151FB772039B202DF7F503965AF778F06994895FAC41D55B");
   assert.ok(!/[^\x20-\x7e]/.test(CLONE_PROC), "one line of printable ASCII");
   assert.match(CLONE_PROC, /^CREATE PROCEDURE \[dbo\]\.\[wts_clone_v1\] @source nvarchar\(256\), @copy nvarchar\(256\), @marker nvarchar\(4000\) AS BEGIN /);
   for (const r of [
@@ -279,8 +279,10 @@ test("7p: the clone procedure's text is pinned; it takes no path, refuses odd na
     /EXEC master\.sys\.xp_delete_file 0, @bak;/,
   ]) assert.match(CLONE_PROC, r);
   // The caller's rights in the copy: these roles and grants, never dbo, db_owner, ownership or BACKUP.
-  assert.match(CLONE_PROC, /ALTER ROLE \[db_datareader\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; ALTER ROLE \[db_datawriter\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; ALTER ROLE \[db_ddladmin\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' \+ QUOTENAME\(@caller\)/);
-  assert.doesNotMatch(CLONE_PROC, /db_owner|db_backupoperator|REPLACE,|WITH REPLACE|TRUSTWORTHY|EXECUTE AS|IMPERSONATE/);
+  // They run as the copy's dbo (a fixed role's members are changed only by db_owner), then REVERT.
+  assert.match(CLONE_PROC, /WITH DEFAULT_SCHEMA = \[dbo\]; EXECUTE AS USER = N''dbo''; ALTER ROLE \[db_datareader\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; ALTER ROLE \[db_datawriter\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; ALTER ROLE \[db_ddladmin\] ADD MEMBER ' \+ QUOTENAME\(@caller\) \+ N'; GRANT EXECUTE, REFERENCES, VIEW DEFINITION TO ' \+ QUOTENAME\(@caller\) \+ N'; REVERT;'/);
+  assert.equal(CLONE_PROC.match(/EXECUTE AS/g)?.length, 1, "the only impersonation: dbo of the new copy, for the roles");
+  assert.doesNotMatch(CLONE_PROC, /db_owner|db_backupoperator|REPLACE,|WITH REPLACE|TRUSTWORTHY|IMPERSONATE/);
   // The only ownership change: the copy gets the source's owner (RESTORE names the caller), checked before the backup.
   assert.deepEqual([...CLONE_PROC.matchAll(/AUTHORIZATION[^;]*;/g)].map((m) => m[0]), ["AUTHORIZATION ON DATABASE::' + QUOTENAME(@copy) + N' TO ' + QUOTENAME(@owner) + N';"]);
   assert.match(CLONE_PROC, /SELECT @owner = SUSER_SNAME\(d\.owner_sid\) FROM sys\.databases d WHERE d\.name = @source; IF @owner IS NULL .*IF @u = N'dbo' OR @owner = @caller BEGIN RAISERROR\(N'wts_clone_v1: refused: the caller owns the source'.*BACKUP DATABASE/);
