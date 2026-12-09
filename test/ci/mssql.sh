@@ -41,10 +41,11 @@ source_sum() {
   local part="$TMP/sum"
   ms sum MS_DEV_DB_URL >"$part.rows" || fail "source_sum: reading the rows failed"
   grep -Eq '^app [1-9][0-9]* [0-9a-f]{64}$' "$part.rows" || fail "source_sum: no rows read"
-  asa master >"$part.db" <<<"SELECT name + '|' + SUSER_SNAME(owner_sid) + '|' + state_desc + '|' + user_access_desc + '|' + recovery_model_desc + '|' + CAST(is_read_only AS varchar(1)) + '|' + collation_name FROM sys.databases WHERE name = N'app';
-SELECT 'prop|' + name + '|' + CAST(value AS nvarchar(4000)) FROM app.sys.extended_properties WHERE class = 0 ORDER BY name;
-SELECT 'obj|' + o.name + '|' + o.type + '|' + CONVERT(varchar(30), o.modify_date, 126) FROM app.sys.objects o WHERE o.is_ms_shipped = 0 ORDER BY o.name;
-SELECT 'user|' + p.name + '|' + p.type + '|' + COALESCE(CONVERT(varchar(200), p.sid, 1), '') FROM app.sys.database_principals p ORDER BY p.name;" ||
+  # CONCAT_WS converts each value; COLLATE avoids Msg 451 between catalog columns of different collations.
+  asa master >"$part.db" <<<"SELECT CONCAT_WS('|', name COLLATE DATABASE_DEFAULT, SUSER_SNAME(owner_sid) COLLATE DATABASE_DEFAULT, state_desc COLLATE DATABASE_DEFAULT, user_access_desc COLLATE DATABASE_DEFAULT, recovery_model_desc COLLATE DATABASE_DEFAULT, is_read_only, collation_name COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name = N'app';
+SELECT CONCAT_WS('|', 'prop', name COLLATE DATABASE_DEFAULT, CAST(value AS nvarchar(4000)) COLLATE DATABASE_DEFAULT) FROM app.sys.extended_properties WHERE class = 0 ORDER BY name;
+SELECT CONCAT_WS('|', 'obj', o.name COLLATE DATABASE_DEFAULT, o.type COLLATE DATABASE_DEFAULT, CONVERT(varchar(30), o.modify_date, 126)) FROM app.sys.objects o WHERE o.is_ms_shipped = 0 ORDER BY o.name;
+SELECT CONCAT_WS('|', 'user', p.name COLLATE DATABASE_DEFAULT, p.type COLLATE DATABASE_DEFAULT, CONVERT(varchar(200), p.sid, 1)) FROM app.sys.database_principals p ORDER BY p.name;" ||
     { cat "$part.db" >&2; fail "source_sum: reading the database failed"; }
   grep -q '^app|app|ONLINE|MULTI_USER|' "$part.db" || fail "source_sum: the database row was not read"
   grep -q '^obj|items|U |' "$part.db" || fail "source_sum: the items table was not read"
@@ -151,16 +152,16 @@ echo "copy: $COPY"
 [ "$(wc -w <<<"$COPY")" = "1" ] || fail "one copy"
 
 step "BACKUP/RESTORE paths: COPY_ONLY in msdb, the copy's files next to the server's, the .bak deleted"
-asa master <<<"SELECT TOP 1 'backupset: ' + database_name + ' copy_only=' + CAST(is_copy_only AS varchar(1)) + ' to ' + m.physical_device_name FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily m ON m.media_set_id = b.media_set_id WHERE b.database_name = N'app' ORDER BY b.backup_finish_date DESC;" | tee "$TMP/bset.txt"
+asa master <<<"SELECT TOP 1 CONCAT('backupset: ', database_name COLLATE DATABASE_DEFAULT, ' copy_only=', is_copy_only, ' to ', m.physical_device_name COLLATE DATABASE_DEFAULT) FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily m ON m.media_set_id = b.media_set_id WHERE b.database_name = N'app' ORDER BY b.backup_finish_date DESC;" | tee "$TMP/bset.txt"
 grep -Eq "copy_only=1 to /var/opt/mssql/data/wts-snapshot-$COPY\.bak" "$TMP/bset.txt" || fail "a COPY_ONLY backup of app"
-asa master <<<"SELECT 'file: ' + type_desc + ' ' + physical_name FROM sys.master_files WHERE database_id = DB_ID(N'$COPY') ORDER BY file_id;" | tee "$TMP/files.txt"
+asa master <<<"SELECT CONCAT('file: ', type_desc COLLATE DATABASE_DEFAULT, ' ', physical_name COLLATE DATABASE_DEFAULT) FROM sys.master_files WHERE database_id = DB_ID(N'$COPY') ORDER BY file_id;" | tee "$TMP/files.txt"
 grep -qx "file: ROWS /var/opt/mssql/data/$COPY.mdf" "$TMP/files.txt" && grep -Eqx "file: LOG /var/opt/mssql/data/${COPY}_2\.ldf" "$TMP/files.txt" || fail "the copy's own files"
 ! docker exec "$C" sh -c 'ls /var/opt/mssql/data/' | grep -q 'wts-snapshot' || fail "the backup file was left in the container"
 ok "COPY_ONLY backup, MOVE to the copy's own files, backup file deleted"
 
 step "who owns the restored copy (design 6a: a known unknown)"
-asa master <<<"SELECT 'sys.databases owner: ' + SUSER_SNAME(owner_sid) FROM sys.databases WHERE name = N'$COPY';
-SELECT 'dbo in the copy maps to: ' + COALESCE(SUSER_SNAME(sid), '(no login)') FROM [$COPY].sys.database_principals WHERE name = N'dbo';" | tee "$TMP/owner.txt"
+asa master <<<"SELECT CONCAT('sys.databases owner: ', SUSER_SNAME(owner_sid)) FROM sys.databases WHERE name = N'$COPY';
+SELECT CONCAT('dbo in the copy maps to: ', COALESCE(SUSER_SNAME(sid), '(no login)')) FROM [$COPY].sys.database_principals WHERE name = N'dbo';" | tee "$TMP/owner.txt"
 ms sql WTS_MS_DB_URL "$COPY" <<<"SELECT 'as wts_app in the copy: user=' + USER_NAME() + ' db_owner=' + CAST(IS_MEMBER('db_owner') AS varchar(2)) + ' control=' + CAST(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL') AS varchar(2));" | tee -a "$TMP/owner.txt"
 grep -qx "sys.databases owner: wts_app" "$TMP/owner.txt" || fail "the copy is owned by wts_app"
 grep -q "user=dbo db_owner=1 control=1" "$TMP/owner.txt" || fail "wts_app is dbo in its copy"
@@ -180,7 +181,7 @@ for q in "DROP DATABASE [app];" "ALTER DATABASE [app] MODIFY NAME = [app_x];" "A
   "EXEC [app].sys.sp_addextendedproperty @name = N'wts_owner', @value = N'forged';" "ALTER LOGIN [app] WITH PASSWORD = N'Taken-Over-1x';" "EXECUTE AS LOGIN = N'app';"; do
   expect_fail "as wts_app: $q" "permission|not able to access|does not exist|Cannot|cannot" ms sql WTS_MS_DB_URL master <<<"$q"
 done
-[ "$(asa master <<<"SELECT name + '|' + SUSER_SNAME(owner_sid) + '|' + CAST(is_read_only AS varchar(1)) FROM sys.databases WHERE name = N'app';")" = "app|app|0" ] || fail "app changed"
+[ "$(asa master <<<"SELECT CONCAT_WS('|', name COLLATE DATABASE_DEFAULT, SUSER_SNAME(owner_sid) COLLATE DATABASE_DEFAULT, is_read_only) FROM sys.databases WHERE name = N'app';")" = "app|app|0" ] || fail "app changed"
 
 step "remove: the worktree is gone; wts prune lists and drops nothing; wts prune --yes drops the copy"
 cd "$FIX"

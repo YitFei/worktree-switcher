@@ -116,3 +116,15 @@ jobs:
           MS_DEV_DB_URL: Server=localhost,1433;Database=app;User Id=app;Password=Ci-only-App-1;TrustServerCertificate=True
           WTS_MS_DB_URL: Server=localhost,1433;Database=app;User Id=wts_app;Password=Ci-only-Wts-App-1;TrustServerCertificate=True
           WTS_TEST_MS_CONTAINER: ${{ job.services.mssql.id }}
+      - name: live mssql tests (quoting payloads, marker batch, G1 probe cases, isolation attacks, password delivery)
+        # A test that skips here fails the job, as for postgres (13f review m2).
+        shell: bash
+        run: |
+          node --test dist/test/db-live-mssql.test.js | tee "$RUNNER_TEMP/live-ms.tap"
+          grep -qx "# skipped 0" "$RUNNER_TEMP/live-ms.tap" || { echo "a live mssql test was skipped; the db job runs them all" >&2; exit 1; }
+          grep -qx "# todo 0" "$RUNNER_TEMP/live-ms.tap" || { echo "a live mssql test is marked todo" >&2; exit 1; }
+        env:
+          WTS_TEST_MS_LIVE: "1"
+          MS_DEV_DB_URL: Server=localhost,1433;Database=app;User Id=app;Password=Ci-only-App-1;TrustServerCertificate=True
+          WTS_MS_DB_URL: Server=localhost,1433;Database=app;User Id=wts_app;Password=Ci-only-Wts-App-1;TrustServerCertificate=True
+          WTS_TEST_MS_CONTAINER: ${{ job.services.mssql.id }}

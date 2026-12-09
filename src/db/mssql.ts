@@ -57,10 +57,17 @@ export function literal(text: string): string {
  */
 export const SESSION = "SET NOCOUNT ON; SET XACT_ABORT ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET QUOTED_IDENTIFIER ON; SET LANGUAGE us_english; SET DATEFORMAT ymd;";
 
+/**
+ * One collation for every value in a row. Catalog columns differ (sys.databases.state_desc is
+ * Latin1_General_CI_AS_KS_WS, names follow the server's collation), and concatenating two of them
+ * fails with Msg 451 (first CI run). A fixed binary collation depends on no server or database
+ * setting; values are compared in wts, not in SQL.
+ */
+export const COLLATE = " COLLATE Latin1_General_100_BIN2";
 /** A result row: `wts|<values joined by |>|.`, so output lines that are not rows (and padding) are never read as values. */
-const row = (...values: string[]) => `SELECT N'wts|' + ${values.join(" + N'|' + ")} + N'|.'`;
+const row = (...values: string[]) => `SELECT N'wts|' + ${values.map((v) => `(${v})${COLLATE}`).join(" + N'|' + ")} + N'|.'`;
 const n = (expr: string) => `CAST(${expr} AS nvarchar(20))`;
-const list = (expr: string, from: string) => `COALESCE((SELECT STRING_AGG(CAST(${expr} AS nvarchar(max)), N',') ${from}), N'')`;
+const list = (expr: string, from: string) => `COALESCE((SELECT STRING_AGG(CAST(${expr} AS nvarchar(max))${COLLATE}, N',') ${from}), N'')`;
 
 /** The statements of the dialect, one function each, testable without a server. */
 export const sql = {
@@ -104,7 +111,7 @@ export const sql = {
       `${row(
         "ORIGINAL_LOGIN()",
         "SUSER_SNAME()",
-        list("t.type + N':' + t.name", "FROM sys.login_token t WHERE t.usage = N'GRANT OR DENY'"),
+        list(`t.type${COLLATE} + N':' + t.name${COLLATE}`, "FROM sys.login_token t WHERE t.usage = N'GRANT OR DENY'"),
         list("p.permission_name", "FROM sys.fn_my_permissions(NULL, N'SERVER') p"),
         n("(SELECT COUNT(*) FROM sys.server_permissions p WHERE p.class = 101 AND p.state IN (N'G', N'W') AND p.grantee_principal_id IN (SELECT t.principal_id FROM sys.login_token t))"),
         `COALESCE((SELECT SUSER_SNAME(d.owner_sid) FROM sys.databases d WHERE d.name = ${literal(source)}), N'')`,
@@ -112,7 +119,7 @@ export const sql = {
       `USE ${ident(source)};`,
       `${row(
         "USER_NAME()",
-        list("t.type + N':' + t.name", "FROM sys.user_token t WHERE t.usage = N'GRANT OR DENY'"),
+        list(`t.type${COLLATE} + N':' + t.name${COLLATE}`, "FROM sys.user_token t WHERE t.usage = N'GRANT OR DENY'"),
         list("p.permission_name", "FROM sys.fn_my_permissions(NULL, N'DATABASE') p"),
         n("(SELECT COUNT(*) FROM sys.database_permissions p WHERE p.class = 4 AND p.state IN (N'G', N'W') AND p.grantee_principal_id IN (SELECT t.principal_id FROM sys.user_token t))"),
       )};`,
