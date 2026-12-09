@@ -142,12 +142,28 @@ function endpoint(conn: Conn): { host: string; port: number } {
 }
 
 /**
+ * The mysql client reads its own commands in piped input (`\!` / system runs a shell command,
+ * source / `\.` reads a file, tee / `\T` writes one, pager, connect...). A dump carries text the
+ * source's users wrote (trigger, routine, event and view bodies), so the client must not read any:
+ * --skip-commands turns off the client commands while DELIMITER and USE still work (mysqldump's
+ * output needs them; checked on 8.4), and --skip-system-command turns off system on its own as a second lock. A client
+ * without both options is refused (clientVersions); verified on 8.0 and 8.4 in CI (live test).
+ */
+export const COMMANDS_OFF = ["--skip-commands", "--skip-system-command"];
+
+/** The options a mysql client must offer for COMMANDS_OFF, as `mysql --help` lists them. */
+export function missingCommandOptions(help: string): string[] {
+  return ["--commands", "--system-command"].filter((o) => !new RegExp(`^\\s+${o}\\s`, "m").test(help));
+}
+
+/**
  * One mysql or mysqldump call. Host mode needs `file`, the option file written by withOptionFile.
- * --protocol=TCP: "localhost" would otherwise mean the Unix socket.
+ * --protocol=TCP: "localhost" would otherwise mean the Unix socket. Every mysql call runs with its
+ * client commands off (COMMANDS_OFF).
  */
 export function toolCall(conn: Conn, tool: "mysql" | "mysqldump", args: string[], file?: string, stdin?: string): ToolCall {
   const { host, port } = endpoint(conn);
-  const who = ["--protocol=TCP", `--host=${host}`, `--port=${port}`, `--user=${conn.info.user}`, "--default-character-set=utf8mb4"];
+  const who = ["--protocol=TCP", `--host=${host}`, `--port=${port}`, `--user=${conn.info.user}`, "--default-character-set=utf8mb4", ...(tool === "mysql" ? COMMANDS_OFF : [])];
   if (conn.docker !== undefined) {
     return { argv: ["sh", "-c", DOCKER_WRAPPER, "sh", tool, ...who, ...args], env: { WTS_MYSQL_CNF: optionFile(conn.info.password) }, dropEnv: MY_ENV, docker: conn.docker, dockerTarget: conn.dockerTarget, label: tool, ...(stdin !== undefined ? { stdin } : {}) };
   }
@@ -278,8 +294,13 @@ const granteeUser = (grantee: string) => /^'(.*)'@'[^']*'$/.exec(grantee)?.[1];
 export function grantsVerdict(grants: GrantRow[], roles: string[], grantee: string, user: string, source: string): string | null {
   const mine = grants.filter((g) => g.grantee === grantee);
   if (roles.some((r) => r.startsWith("*@") || userOf(r) === user)) return `${user} has a role granted (wts cannot vouch for a role's rights)`;
-  const global = mine.filter((g) => g.level === "global" && !GLOBAL_PRIVILEGES.includes(g.privilege));
-  if (global.length) return `${user} has global privileges (${few(global.map((g) => g.privilege))}), which reach every database`;
+  // A global right WITH GRANT OPTION, even USAGE, lets the user pass its rights on (review m2).
+  const global = mine.filter((g) => g.level === "global" && (!GLOBAL_PRIVILEGES.includes(g.privilege) || g.grantable));
+  if (global.length) return `${user} has global privileges (${few(global.map((g) => `${g.privilege}${g.grantable ? " WITH GRANT OPTION" : ""}`))}), which reach every database`;
+  // Any right in the mysql system schema writes the grant tables: it becomes any right after a
+  // FLUSH PRIVILEGES or a restart (review m1).
+  const system = mine.filter((g) => (g.level === "schema" ? grantMatches(g.on, "mysql") : g.level !== "global" && g.on.toLowerCase() === "mysql"));
+  if (system.length) return `${user} has ${few(system.map((g) => g.privilege))} in the mysql system schema (${few(system.map((g) => `${g.level} ${g.on}`))}), which holds the grant tables`;
   const onSource = mine.filter((g) => (g.level === "schema" ? grantMatches(g.on, source) : g.level !== "global" && g.on.toLowerCase() === source.toLowerCase()));
   const allowed = (g: GrantRow) => (g.level === "schema" ? (SOURCE_PRIVILEGES as readonly string[]) : g.level === "table" ? SOURCE_TABLE_PRIVILEGES : ["SELECT"]).includes(g.privilege);
   const extra = onSource.filter((g) => !allowed(g) || g.grantable);
@@ -309,16 +330,40 @@ export function probeVerdict(rows: string[][], user: string, source: string): st
 /**
  * The DEFINER of views, triggers, routines and events is removed from the dump on its way into the
  * copy, so they are created as the restricted user (creating them as another account would need
- * SET_USER_ID / SET_ANY_DEFINER; the same idea as pg_restore --no-owner). Lines of row data
- * (INSERT INTO ...) pass unchanged; the stream is handled as bytes, one line at a time.
+ * SET_USER_ID / SET_ANY_DEFINER; the same idea as pg_restore --no-owner).
+ *
+ * Only the clauses mysqldump itself writes are removed, at their fixed places at the start of a
+ * line (review B1: removing DEFINER text anywhere let a trigger body flip the client's quote state):
+ *   view     `/*!50013 DEFINER=`u`@`h` SQL SECURITY DEFINER *\/` (the whole line)
+ *   trigger  `/*!50003 CREATE*\/ /*!50017 DEFINER=`u`@`h`*\/ /*!50003 TRIGGER ...`
+ *   event    `/*!50106 CREATE*\/ /*!50117 DEFINER=`u`@`h`*\/ /*!50106 EVENT ...`
+ *   routine  `CREATE DEFINER=`u`@`h` PROCEDURE|FUNCTION ...`
+ * at most one per line, and only when user and host are plain names (DEFINER_NAME). A body line
+ * can look like one of these (inside a string), so the removal must not change how the mysql
+ * client reads anything after it, wherever it lands: the removed text has no quote, backslash,
+ * slash, star, hash, semicolon or white space, its four backticks pair up, and the characters on
+ * both sides are a space or `*`, so no string, identifier, comment, command or delimiter starts or
+ * ends differently (test/db-mysql.test.ts runs the client's reading over hostile bodies). A
+ * DEFINER with any other name stays, and the restore then fails (SET_USER_ID): it never runs
+ * under another name. The restore client also runs with its client commands off (COMMANDS_OFF).
  */
+const DEFINER_NAME = "`[A-Za-z0-9_.%$:-]*`";
+const DEFINER = `DEFINER=${DEFINER_NAME}@${DEFINER_NAME}`;
+export const DEFINER_PLACES: readonly RegExp[] = [
+  new RegExp(String.raw`^(/\*!50013 )${DEFINER} (SQL SECURITY (?:DEFINER|INVOKER) \*/\r?\n?)$`),
+  new RegExp(String.raw`^(/\*!50003 CREATE\*/ /\*!50017 )${DEFINER}(\*/ /\*!50003 TRIGGER )`),
+  new RegExp(String.raw`^(/\*!50106 CREATE\*/ /\*!50117 )${DEFINER}(\*/ /\*!50106 EVENT )`),
+  new RegExp(String.raw`^(CREATE )${DEFINER} ((?:PROCEDURE|FUNCTION) )`),
+];
+
 export function definerStripper(): Transform {
   let rest = Buffer.alloc(0);
   const fix = (line: Buffer): Buffer => {
-    if (line.subarray(0, 12).toString("latin1") === "INSERT INTO ") return line;
     const text = line.toString("latin1");
-    const out = text.replace(/DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`/g, "");
-    return out === text ? line : Buffer.from(out, "latin1");
+    for (const place of DEFINER_PLACES) {
+      if (place.test(text)) return Buffer.from(text.replace(place, "$1$2"), "latin1");
+    }
+    return line;
   };
   return new Transform({
     transform(chunk: Buffer, _enc, done) {
@@ -376,6 +421,11 @@ async function clientVersions(conn: Conn): Promise<string> {
     const v = clientVersion(out);
     if (v === undefined || Number(v.split(".")[0]) < 8) throw new WtsError(`${tool} ${where} is not a MySQL 8 client (${out.trim().slice(0, 80)})`);
     version = v;
+  }
+  const help = await tools.run({ argv: ["mysql", "--no-defaults", "--help"], dropEnv: MY_ENV, docker: conn.docker, dockerTarget: conn.dockerTarget }, STATEMENT_TIMEOUT_SEC);
+  const missing = missingCommandOptions(help);
+  if (missing.length) {
+    throw new WtsError(`mysql ${where} (${version}) cannot turn its client commands off (no ${missing.join(", ")}); wts refuses to restore a dump with it, as text in the source's triggers and routines could run commands. Use a newer MySQL 8.0 or 8.4 client`);
   }
   return version;
 }

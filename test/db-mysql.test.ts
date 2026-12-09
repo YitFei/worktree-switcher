@@ -8,6 +8,9 @@
 // - an admin that is too strong (decision 7m): the G1 probe passes only a full answer with the read
 //   set on the source and no global right, role or grant option;
 // - setup taking over a user (decision 7n): only a new user, or the '%' account carrying the marker;
+// - a dump that carries client commands in its bodies (review B1): only mysqldump's own DEFINER
+//   clauses are removed and the removal never changes how the client reads the rest; the mysql
+//   client runs with its client commands off, and a client without the options is refused;
 // - G8: setup's statements only create, align and grant; wts never sends trigger or event DDL.
 // The real-server runs are in test/ci/mysql.sh and test/db-live-mysql.test.ts (CI db-mysql job).
 import assert from "node:assert/strict";
@@ -18,10 +21,11 @@ import type { Conn, SetupRequest } from "../src/db/dialect.js";
 import { dockerSources, dockerTarget } from "../src/db/docker.js";
 import { formatMarker, roleMarker } from "../src/db/guards.js";
 import {
-  COPY_PRIVILEGES, DOCKER_WRAPPER, countGap, SOURCE_PRIVILEGES, clientVersion, copyPattern, definerStripper, grantMatches, literal, myPrintSql,
+  COMMANDS_OFF, COPY_PRIVILEGES, DOCKER_WRAPPER, countGap, missingCommandOptions, SOURCE_PRIVILEGES, clientVersion, copyPattern, definerStripper, grantMatches, literal, myPrintSql,
   mySetupPlan, mySetupState, mySetupWarnings, mysql, optionFile, probeVerdict, setupSql, snapshotCalls, sql, textString, toolCall, withOptionFile,
 } from "../src/db/mysql.js";
 import { commandLine, toolEnv } from "../src/db/run-tool.js";
+import { HOSTILE_DUMP } from "./fixtures/my-hostile-dump.js";
 import { PAYLOADS } from "./fixtures/pg-payloads.js";
 
 const hex = (s: string) => Buffer.from(s, "utf8").toString("hex").toUpperCase();
@@ -169,6 +173,14 @@ test("G1 probe: the user setup makes passes; every stronger grant is a reason (d
     [[["schema", "app", "SELECT", true]], /SELECT WITH GRANT OPTION on app/],
     [[["table", "app", "DROP"]], /DROP on app \(table app\)/],
     [[["column", "app", "UPDATE"]], /UPDATE on app \(column app\)/],
+    // Review m2: a global grant option, even on the allowed USAGE / SHOW_ROUTINE.
+    [[["global", "*", "SHOW_ROUTINE", true]], /global privileges \(SHOW_ROUTINE WITH GRANT OPTION\)/],
+    [[["global", "*", "USAGE", true]], /global privileges \(USAGE WITH GRANT OPTION\)/],
+    // Review m1: any right in the mysql system schema (the grant tables), by name or pattern.
+    [[["schema", "mysql", "UPDATE"]], /UPDATE in the mysql system schema \(schema mysql\)/],
+    [[["schema", "my%", "SELECT"]], /SELECT in the mysql system schema \(schema my%\)/],
+    [[["table", "mysql", "INSERT"]], /INSERT in the mysql system schema \(table mysql\)/],
+    [[["column", "MYSQL", "UPDATE"]], /UPDATE in the mysql system schema/],
   ];
   for (const [grants, re] of cases) assert.match(probeVerdict(probeRows("wts_app", [...WTS_APP, ...grants]), "wts_app", "app") ?? "passed", re);
   // A pattern that only looks like the source does not match it: \_ is a literal _.
@@ -186,7 +198,7 @@ test("G1 probe: roles, another session user, a malformed answer and an unseen so
   assert.throws(() => probeVerdict([rows[0], ["source", "0"], ["end"]], "wts_app", "app"), /not found/);
   // A superuser's answer lists everyone's grants: only its own count, and root's are global.
   const root = [["who", hex("root@%"), hex("root@localhost"), hex("8.0.40")], ["source", "1"], ["global", hex("'root'@'%'"), hex("DROP"), "YES"], ...probeRows("wts_app", WTS_APP).slice(2)];
-  assert.match(probeVerdict(root, "root", "app") ?? "", /root has global privileges \(DROP\)/);
+  assert.match(probeVerdict(root, "root", "app") ?? "", /root has global privileges \(DROP WITH GRANT OPTION\)/);
 });
 
 test("grant patterns: copies are granted by the template's escaped prefix, never one that covers the source", () => {
@@ -215,12 +227,49 @@ async function strip(chunks: string[]): Promise<string> {
   return Buffer.concat(out).toString("latin1");
 }
 
-test("snapshot: DEFINER clauses are removed from views, triggers, routines and events, row data is untouched", async () => {
+/**
+ * How the mysql client reads piped input, as far as B1 needs it: where strings ('...' "..." with
+ * backslash escapes), identifiers (`...`) and comments (/* ... *\/, not /*! which is code; -- and #
+ * to the end of the line) start and end, and which client commands it sees outside them (a
+ * backslash command anywhere, a named command at the start of a line). Returns the state at the
+ * start of every line and the commands in order.
+ */
+function clientReading(input: string): { states: string[]; commands: string[] } {
+  const NAMED = /^\s*(system|source|tee|notee|pager|nopager|connect|charset|warnings|nowarning|rehash|status|exit|quit|go|ego|print|prompt|edit|help|clear|resetconnection|query_attributes|delimiter|use)(\s|;|$)/i;
+  let state = "code";
+  const states: string[] = [];
+  const commands: string[] = [];
+  for (const line of input.split("\n")) {
+    states.push(state);
+    const named = state === "code" ? NAMED.exec(line) : null;
+    if (named) commands.push(named[1].toLowerCase());
+    for (let i = 0; i < line.length; i++) {
+      const [c, n, m] = [line[i], line[i + 1], line[i + 2]];
+      if (state === "code") {
+        if (c === "'" || c === '"' || c === "`") state = c;
+        else if (c === "/" && n === "*" && m !== "!" && m !== "+") (state = "/*"), i++;
+        else if (c === "#" || (c === "-" && n === "-" && (m === undefined || /\s/.test(m)))) break;
+        else if (c === "\\") commands.push(`\\${n ?? ""}`), i++;
+      } else if (state === "/*") {
+        if (c === "*" && n === "/") (state = "code"), i++;
+      } else if (state === "`") {
+        if (c === "`") state = "code";
+      } else if (c === "\\") i++;
+      else if (c === state) state = "code";
+    }
+  }
+  return { states, commands };
+}
+
+/** The stripper of 7498f2d (review B1): every DEFINER=`..`@`..` outside INSERT lines. */
+const oldStrip = (dump: string) => dump.split("\n").map((l) => (l.startsWith("INSERT INTO ") ? l : l.replace(/DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`/g, ""))).join("\n");
+
+test("snapshot: only mysqldump's own DEFINER clauses are removed (views, triggers, routines, events), row data untouched", async () => {
   const dump = [
     "/*!50001 CREATE ALGORITHM=UNDEFINED */\n/*!50013 DEFINER=`app`@`%` SQL SECURITY DEFINER */\n/*!50001 VIEW `v` AS select 1 */;\n",
     "/*!50003 CREATE*/ /*!50017 DEFINER=`app`@`%`*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `items` FOR EACH ROW SET NEW.n = 1 */;;\n",
-    "CREATE DEFINER=`a``pp`@`local``host` PROCEDURE `p`()\nBEGIN SELECT 1; END ;;\n",
-    "/*!50106 CREATE*/ /*!50117 DEFINER=`app`@`%`*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1 */ ;;\n",
+    "CREATE DEFINER=`wts-app.1`@`10.0.%` PROCEDURE `p`()\nBEGIN SELECT 1; END ;;\n",
+    "/*!50106 CREATE*/ /*!50117 DEFINER=`app`@`::1`*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1 */ ;;\n",
     "INSERT INTO `items` VALUES (1,'DEFINER=`app`@`%` stays'),(2,'\xd5\\'');\n",
   ].join("");
   // Split at every byte position class: inside a DEFINER, inside a row, at a newline.
@@ -228,8 +277,70 @@ test("snapshot: DEFINER clauses are removed from views, triggers, routines and e
     const out = await strip([dump.slice(0, at), dump.slice(at)]);
     assert.equal((out.match(/DEFINER=`/g) ?? []).length, 1, "only the one inside row data is left");
     assert.ok(out.includes("INSERT INTO `items` VALUES (1,'DEFINER=`app`@`%` stays'),(2,'\xd5\\'');\n"));
-    assert.ok(out.includes("/*!50013  SQL SECURITY DEFINER */") && out.includes("CREATE  PROCEDURE `p`()"));
+    assert.ok(out.includes("/*!50013 SQL SECURITY DEFINER */\n") && out.includes("\nCREATE PROCEDURE `p`()\n"));
+    assert.ok(out.includes("/*!50003 CREATE*/ /*!50017 */ /*!50003 TRIGGER `t`") && out.includes("/*!50106 CREATE*/ /*!50117 */ /*!50106 EVENT `e`"));
   }
+  // Anywhere else, or a name with a character outside DEFINER_NAME: left alone (the restore then
+  // fails on SET_USER_ID; it never runs under another name).
+  for (const line of [
+    "CREATE DEFINER=`a``pp`@`%` PROCEDURE `p`()",
+    "CREATE DEFINER=`o'x`@`%` PROCEDURE `p`()",
+    "CREATE DEFINER=`a`@`%` TRIGGER `t`",
+    " CREATE DEFINER=`a`@`%` PROCEDURE `p`()",
+    "SET @a = 'x', @b = 'CREATE DEFINER=`a`@`%` PROCEDURE `p`()'",
+    "/*!50013 DEFINER=`a`@`%` SQL SECURITY DEFINER */ \\! touch x",
+    "/*!50003 CREATE*/ /*!50017 DEFINER=`a\\`@`%`*/ /*!50003 TRIGGER `t`",
+  ]) {
+    assert.equal(await strip([`${line}\n`]), `${line}\n`, line);
+  }
+});
+
+test("snapshot, hostile bodies (review B1): a real dump with client commands hidden in trigger, event, routine and view bodies and comments reads the same after the strip", async () => {
+  const before = clientReading(HOSTILE_DUMP);
+  assert.deepEqual([...new Set(before.commands)], ["delimiter"], "the dump as mysqldump wrote it runs no client command but DELIMITER");
+  for (const at of [100, HOSTILE_DUMP.indexOf("DEFINER=`root`") + 12, HOSTILE_DUMP.indexOf("\\! touch")]) {
+    const out = await strip([HOSTILE_DUMP.slice(0, at), HOSTILE_DUMP.slice(at)]);
+    assert.deepEqual(clientReading(out), before, "same states at every line start, same commands");
+    assert.ok(!out.includes("`root`@`localhost`"), "every definer mysqldump wrote is gone");
+    assert.equal(out.split("'DEFINER=`'").length, HOSTILE_DUMP.split("'DEFINER=`'").length, "the DEFINER text inside bodies stays");
+  }
+  // The model can say no: 7498f2d's stripper turns body text into client commands.
+  const old = clientReading(oldStrip(HOSTILE_DUMP));
+  assert.notDeepEqual(old.states, before.states);
+  assert.ok(old.commands.includes("\\!"), old.commands.join(" "));
+});
+
+test("snapshot, hostile bodies (review B1): a line that looks like mysqldump's own, in a string, identifier or comment, does not change the reading of what follows", async () => {
+  const places = [
+    "/*!50013 DEFINER=`app`@`%` SQL SECURITY DEFINER */",
+    "/*!50003 CREATE*/ /*!50017 DEFINER=`a-b`@`%`*/ /*!50003 TRIGGER `t` ",
+    "/*!50106 CREATE*/ /*!50117 DEFINER=`app`@`localhost`*/ /*!50106 EVENT `e` ",
+    "CREATE DEFINER=`app`@`::1` FUNCTION `f`() ",
+  ];
+  const contexts: [string, string][] = [["SELECT '", "'"], ['SELECT "', '"'], ["SELECT `", "`"], ["SELECT 1 /* ", " */"], ["SELECT '\\", "'"]];
+  for (const place of places) {
+    for (const [open, close] of contexts) {
+      for (const tail of ["", "*/", "'", "`", "\\", "-- x"]) {
+        const text = `${open}\n${place}${tail}\n\\! touch /tmp/x\nsource /tmp/x\n${close};\n`;
+        const out = await strip([text]);
+        if (tail === "" || !place.startsWith("/*!50013")) assert.notEqual(out, text, "the place was stripped"); // the view's is a whole line
+        assert.deepEqual(clientReading(out), clientReading(text), JSON.stringify(text));
+      }
+    }
+  }
+});
+
+test("restore: every mysql call runs with client commands off; a client without the options is refused", () => {
+  assert.deepEqual(COMMANDS_OFF, ["--skip-commands", "--skip-system-command"]);
+  const { dump, restore } = snapshotCalls(host, "app", "app_feat", "f.cnf");
+  for (const c of [restore, toolCall(host, "mysql", ["--batch"], "f.cnf", "SELECT 1;"), toolCall(docker, "mysql", ["--batch"], undefined, "SELECT 1;")]) {
+    for (const o of COMMANDS_OFF) assert.ok(c.argv.includes(o), `${o} in ${c.argv.join(" ")}`);
+  }
+  assert.ok(!dump.argv.includes("--skip-commands"), "mysqldump has no such option");
+  const help = "  --commands          Enable or disable processing of local mysql commands.\n  --system-command    Enable (by default) or disable the system mysql command.\n";
+  assert.deepEqual(missingCommandOptions(help), []);
+  assert.deepEqual(missingCommandOptions("  --compress  Use compression.\n  --system-command    ...\n"), ["--commands"]);
+  assert.deepEqual(missingCommandOptions("  -G, --named-commands  Enable named commands.\n"), ["--commands", "--system-command"]);
 });
 
 test("tools: client versions; MariaDB and pre-8 clients are not accepted", () => {

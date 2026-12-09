@@ -10,8 +10,11 @@
 //   - the G1 probe against real grants: wts_app passes; root, ALL on the source, a pattern covering
 //     it, and a role each give a reason, and such a user really can change the source
 //   - password delivery: right works (with # ; space $), wrong or missing refused and not printed
+//   - hostile bodies (review B1): client commands in trigger, event, routine and view bodies and
+//     comments do not run during a create (host and docker), and the bodies copy byte for byte
 // Needs WTS_TEST_MY_LIVE=1, WTS_CI_SUPERUSER, DEV_DB_URL, WTS_DB_URL, WTS_TEST_MY_CONTAINER.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -180,5 +183,75 @@ test("password delivery: a wrong or missing password is refused and not printed,
         return true;
       });
     }
+  }
+});
+
+// Review B1: bodies that hide client commands behind DEFINER text. The trigger and event are made by
+// wts_app itself (it holds TRIGGER and EVENT on the source); the routines and view by the source's
+// owner. On 7498f2d the trigger's `\!` ran as root inside the DB container during the next create.
+const B1_FILES = ["/tmp/wts-b1-trigger", "/tmp/wts-b1-event", "/tmp/wts-b1-tee", "/tmp/wts-b1-tee2", "/tmp/wts-b1-proc", "/tmp/wts-b1-view"];
+const B1_SOURCED = "/tmp/wts-b1.sql";
+const GADGET = "@a = 'DEFINER=`', @`@` = 1, @`x` = '";
+const B1_AS_WTS_APP = [
+  `CREATE TRIGGER app.wts_b1_t BEFORE INSERT ON app.items FOR EACH ROW SET ${GADGET}\n\\! touch /tmp/wts-b1-trigger\n';`,
+  `CREATE EVENT app.wts_b1_e ON SCHEDULE EVERY 1 DAY DISABLE DO SET ${GADGET}\nsystem touch /tmp/wts-b1-event\n';`,
+].join("\n");
+const B1_AS_OWNER = [
+  "DELIMITER ;;",
+  `CREATE PROCEDURE app.wts_b1_p() BEGIN SET ${GADGET}\ntee /tmp/wts-b1-tee\n\\T /tmp/wts-b1-tee2\n'; /* *DEFINER=\`a\`@\`b\`/\n\\. ${B1_SOURCED}\n\\! touch /tmp/wts-b1-proc\n*/ SELECT 1; END;;`,
+  `CREATE FUNCTION app.wts_b1_f() RETURNS INT DETERMINISTIC BEGIN SET ${GADGET}\nsource ${B1_SOURCED}\n'; RETURN 1; END;;`,
+  "DELIMITER ;",
+  "CREATE VIEW app.wts_b1_v AS SELECT 'DEFINER=`' AS `@`, 1 AS `x`, '\\! touch /tmp/wts-b1-view' AS `y`;",
+].join("\n");
+const B1_DROP = "DROP TRIGGER IF EXISTS app.wts_b1_t; DROP EVENT IF EXISTS app.wts_b1_e; DROP PROCEDURE IF EXISTS app.wts_b1_p; DROP FUNCTION IF EXISTS app.wts_b1_f; DROP VIEW IF EXISTS app.wts_b1_v; DROP DATABASE IF EXISTS app_wt_b1;";
+/** Each hostile object's body and definer in `db`, as hex. */
+const b1Bodies = (db: string) =>
+  su(
+    [
+      `SELECT 'trigger', HEX(ACTION_STATEMENT), HEX(DEFINER) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = '${db}' AND TRIGGER_NAME = 'wts_b1_t';`,
+      `SELECT 'event', HEX(EVENT_DEFINITION), HEX(DEFINER) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = '${db}' AND EVENT_NAME = 'wts_b1_e';`,
+      `SELECT 'routine', HEX(ROUTINE_DEFINITION), HEX(DEFINER) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '${db}' AND ROUTINE_NAME LIKE 'wts\\_b1\\_%' ORDER BY ROUTINE_NAME;`,
+      `SELECT 'view', HEX(VIEW_DEFINITION), HEX(DEFINER) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '${db}' AND TABLE_NAME = 'wts_b1_v';`,
+    ].join("\n"),
+  ).then((out) => out.trim().split("\n").map((l) => l.replace(/\r$/, "").split("\t")));
+const inContainer = (script: string) => execFileSync("docker", ["exec", process.env.WTS_TEST_MY_CONTAINER!, "sh", "-c", script], { encoding: "utf8" });
+
+test("hostile bodies (review B1): client commands hidden in trigger, event, routine and view bodies and comments do not run in the create, host or docker mode; the bodies copy byte for byte", { skip }, async () => {
+  const sourced = "CREATE TABLE wts_b1_sourced (i INT);\n";
+  try {
+    await su(B1_DROP);
+    await q(conn("WTS_DB_URL"), B1_AS_WTS_APP);
+    await su(B1_AS_OWNER);
+    const source = await b1Bodies("app");
+    assert.deepEqual(source.map((r) => r[0]), ["trigger", "event", "routine", "routine", "view"], "the hostile objects exist on the source");
+    // What `source` and `\.` would read, on the host and in the container.
+    fs.writeFileSync(B1_SOURCED, sourced);
+    inContainer(`printf '%s' '${sourced}' > ${B1_SOURCED}; rm -f ${B1_FILES.join(" ")}`);
+    for (const f of B1_FILES) fs.rmSync(f, { force: true });
+    for (const docker of [false, true]) {
+      const mode = docker ? "docker" : "host";
+      const c = conn("WTS_DB_URL", { docker });
+      await mysql.createDatabase(c, "app_wt_b1");
+      await mysql.writeMarker(c, "app_wt_b1", formatMarker({ wts: "s1", worktree: "b1", database: "app_wt_b1", source: "app", created: "t" }));
+      let failure: Error | undefined;
+      try {
+        await mysql.snapshot(c, "app", "app_wt_b1", 300, () => {});
+      } catch (e) {
+        failure = e as Error;
+      }
+      // First what ran (on 7498f2d the trigger's \! ran, then the restore failed on line 50).
+      assert.deepEqual(B1_FILES.filter((f) => fs.existsSync(f)), [], `${mode}: no client command ran on the host`);
+      assert.equal(inContainer(`for f in ${B1_FILES.join(" ")}; do [ -e "$f" ] && echo "$f"; done; true`).trim(), "", `${mode}: no client command ran in the container`);
+      assert.equal((await su("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_NAME = 'wts_b1_sourced';")).trim(), "0", `${mode}: no file was sourced`);
+      assert.equal(failure, undefined, `${mode}: ${failure?.message}`);
+      const copy = await b1Bodies("app_wt_b1");
+      assert.deepEqual(copy.map((r) => r.slice(0, 2)), source.map((r) => r.slice(0, 2)), `${mode}: every body byte for byte`);
+      assert.deepEqual(copy.map((r) => Buffer.from(r[2], "hex").toString()), copy.map(() => "wts_app@%"), `${mode}: the copy's objects are wts_app's`);
+      await mysql.dropDatabase(c, "app_wt_b1", { force: false });
+    }
+  } finally {
+    await su(B1_DROP);
+    fs.rmSync(B1_SOURCED, { force: true });
+    inContainer(`rm -f ${B1_SOURCED} ${B1_FILES.join(" ")}`);
   }
 });
