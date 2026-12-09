@@ -43,6 +43,14 @@
   - `test/db-live-postgres.test.ts` (runs only with `WTS_TEST_PG_LIVE=1`): the `test/fixtures/pg-payloads.ts` payloads through `literal()` and the marker against the real server, with `standard_conforming_strings` on and off and each client encoding with `backslash_quote = on`, plus two tests that show it can say no; the 13d B3/B4/B7 create cycle in host and docker mode on a database with shadows, a stored role, GBK and `standard_conforming_strings` off; the G1 probe; password delivery in host and docker mode (right one works, wrong or missing one refused and not printed).
   - `src/platform/posix.ts`: `killTreePosix` (SIGSTOP the tree, re-read `ps`, SIGKILL, SIGCONT), used by `tools.run` on Linux and macOS; tested in `test/kill-tree.test.ts` (pure tree walk everywhere, real kills on POSIX).
   - Credentials: `DEV_DB_URL` and `WTS_DB_URL` are throwaway literals in the job env (GitHub masks URL credentials, shown `***`). The service's `POSTGRES_PASSWORD` is printed by GitHub's own `docker create` line, so it is only a bootstrap: the first step makes a random superuser password, masks it, sets it over stdin, checks the bootstrap one is refused, and exports `WTS_CI_SUPERUSER` through `GITHUB_ENV`.
+- **13g is built** ([PR #13](https://github.com/YitFei/worktree-switcher/pull/13), draft): the mysql dialect (`src/db/mysql.ts`, registered in `DIALECTS`), its `wts db setup` builder, and the CI job `db-mysql` (ubuntu-24.04, matrix `mysql:8.0` and `mysql:8.4` service containers).
+  - Quoting: every value is `_utf8mb4 X'<hex>' COLLATE utf8mb4_bin` (`literal`), so no sql_mode (`NO_BACKSLASH_ESCAPES`, `ANSI_QUOTES`) or client character set (GBK, BIG5, SJIS) changes where it ends; where the grammar needs a plain string (user COMMENT, IDENTIFIED BY) only printable ASCII without `'` and `\` (`textString`); every statement is checked to be ASCII before it is sent. Names: `ident` (isDatabaseName, never a leading `-`, which argv would read as an option).
+  - Isolation: every tool starts with `--defaults-file=<file wts wrote>` (only the password in it), so no my.cnf, ~/.my.cnf or the container's /etc/my.cnf is read; `MYSQL_TEST_LOGIN_FILE` points at a missing file (no .mylogin.cnf); inherited `MYSQL*` / `LIBMYSQL_*` are dropped on the host; the container's own are cleared with `env -u` (`CLIENT_ENV` in `docker.ts`, shared with postgres's `PG*`); host, port, user, `--protocol=TCP` and `--default-character-set=utf8mb4` on argv. Host mode: the file in a new private temp folder, mode 0600, removed after. Docker mode: `sh -c` writes it inside the container from `-e WTS_MYSQL_CNF` (umask 077, `mktemp`), removes it when the tool ends.
+  - G1 probe: deny by default over the user's own grant rows (global, schema patterns, table, column, roles, mandatory_roles, grant option); passes only USAGE + SHOW_ROUTINE globally and `SELECT, SHOW VIEW, TRIGGER, EVENT` on the source. Same function for setup's G8.4 check of an existing user.
+  - Snapshot: `mysqldump --single-transaction --routines --triggers --events --no-tablespaces --set-gtid-purged=OFF --hex-blob --ignore-table=<source>._wts_owner <source>` piped through `definerStripper` (DEFINER clauses removed outside row data) into `mysql --database=<copy>`; then the object counts of source and copy (tables, views, triggers, routines, events) must match.
+  - Setup (7n): `CREATE USER '<role>'@'%' IDENTIFIED BY ... COMMENT '<wts-role marker>'`; only the marked `'%'` account is ever changed (password realigned with `ACCOUNT UNLOCK` when a login with it fails); the source read grant, the copies' pattern grant and `SHOW_ROUTINE`. Warnings: the `from` user can drop the source; databases the copies' pattern already covers that are not wts copies; the trigger/event limit; binary logging without `log_bin_trust_function_creators`.
+  - Shared changes: `ToolCall.label`, `tools.pipe(..., through?)` (a transform on the stream), `CLIENT_ENV`, `SetupRequest.nameTemplate`, `roleMarker` moved to `guards.ts` (postgres re-exports it).
+  - CI proof: see PR #13 (green run link, both versions): setup twice (second only unchanged), copies in docker and host mode with rows, views, triggers, routines and events, G1 (16 statements refused, inside the container too), the trigger/event limit, a superuser admin refused (7m), 2f rollback, wrong password, prune, source checksum unchanged; 7 live tests, 0 skipped.
 - Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
 - The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
@@ -66,7 +74,9 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 6. 13f: built (see above). What 13g/13h must know:
    - Add a service and a `test/ci/<engine>.sh` next to `postgres.sh` in the same `db` job (README 13j); `npm ci --force` is needed on Linux because `package.json` says `"os": ["win32"]` (EBADPLATFORM without it, first 13f run).
    - GitHub prints a service's `env` values in its `docker create` line; a root password there must be a bootstrap that the first step replaces with a random masked one, as for postgres.
-7. 13g (mysql) and 13h (mssql), in parallel after 13f.
+7. 13g (mysql): built (see above). 13h (mssql) in parallel. What 13h/13i must know:
+   - `test/db-config.test.ts` "a database type without a dialect" now uses mssql; 13h removes or retargets it.
+   - 13i "Hardening" must carry the mysql items: (a) the restricted user can create and drop triggers and events in the source (TRIGGER and EVENT are needed to copy them; owner's decision, option A, 2026-12-09); (b) the `from` user usually has ALL on the source, so anything holding it can drop it outside wts; (c) the copies' grant pattern (`<prefix>\_%`) also covers any other database with that prefix: keep the prefix for wts copies only (setup warns); (d) a source with triggers or stored functions needs `log_bin_trust_function_creators = ON` when binary logging is on (it already does for its own non-SUPER user); (e) the container's root password is in its environment (6a bypass c).
 8. 13i: README "Database snapshots" and "Hardening" sections, CHANGELOG entry for decision 7c (`prune` needs `--yes`). Note for 13i (decision 7m): say that the source is treated as trusted development data and its functions run as the restricted role while copying, and that `guard: "wts"` no longer allows a superuser admin at create.
 
 13a, 13b, 13d, 13e and 13f share one branch, each depending on the one before.
@@ -100,7 +110,15 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 
 - `npm ci` on Linux refuses the root package because of `"os": ["win32"]` (EBADPLATFORM, 13f's first CI run); the `db` job uses `npm ci --force`. Whether `npm install -g` of the published package works on Linux or macOS is not checked.
 - 13f known limits: the CI job is postgres 16 only (the G1 probe's pre-16 CREATEROLE branch is not run against a 15 server); the superuser prompt is still untested (CI uses `--superuser-env`).
-- MySQL facts not verified (README 9c).
+- MySQL: README 9c lists what CI verified on 8.0.46 and 8.4.13 and what is still not verified (9.x, MariaDB, MYSQL_PWD).
+- 13g known limits (not fixed):
+  - Trigger/event limit (above, owner's option A): proven in CI, written for 13i's Hardening.
+  - Docker mode: the option file lives in the container's /tmp while the tool runs; if the tool is killed with SIGKILL (wts timeout kills the local `docker exec`), the file (mode 0600, the admin password, which is in the user's environment anyway) may stay until the container is recreated (inferred).
+  - A mysql password must be printable ASCII without `'`, `"` and `\` (option file and IDENTIFIED BY); setup refuses others before any statement. Generated passwords (base64url) always fit.
+  - The DEFINER removal works line by line and leaves lines that start with `INSERT INTO ` alone; a routine body line containing the text DEFINER=`x`@`y` would lose it (inferred, not tested).
+  - Data is copied with `--default-character-set=utf8mb4` and `--hex-blob`; an `init_connect` that sets another character set reaches mysqldump's session too. The live test ran the create cycle under `init_connect = 'SET NAMES gbk'` and checked the marker, not the rows.
+  - `exists()` reads `information_schema.SCHEMATA`, which shows only databases the user has a right on; a database outside the copies' pattern is invisible to it (wts could not create one there anyway).
+  - Host mode was run with the runner's 8.0.46 client against both servers; other client/server pairs are not tested.
 - Whether the layer-3 agent hook is built is outside this repo (decision 7e).
 
 ## Decisions made
@@ -113,6 +131,17 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 - `DropResult` gained `refused`; `wts remove` fails (exit 1) with a refusal message when a guard refused.
 - `wts prune` prints one line per resource (not one per worktree), with the driver's new `subject()`.
 - In `ensureResources`, a `creating` record counts as missing outside the lock (wait for a live create), and as removing under it.
+
+13g (reversible unless marked; details in PR #13 "Decisions made"):
+- Owner, 2026-12-09 (via Eren): option A, the approved design's grants: the restricted user keeps TRIGGER and EVENT on the source; the limit is proven in CI and written as a known limit and for 13i's Hardening.
+- `SHOW_ROUTINE` added to the grants (not in the design): mysqldump left routines out silently without it (first CI run).
+- Values are hex literals with an introducer, not escaped strings: the only form whose meaning no sql_mode or character set changes.
+- Password delivery is `--defaults-file` (the design said `--defaults-extra-file`, which would still read every other option file).
+- DEFINER clauses are removed from the dump stream (not in the design): restoring them as another account needs SET_USER_ID / SET_ANY_DEFINER, and the restricted user must not have that; objects in copies belong to the restricted user, like `--no-owner` in postgres.
+- After the restore, the object counts of source and copy must match, or the create fails and rolls back.
+- The user marker is the COMMENT of CREATE USER (one statement, so a user setup made always carries it); only the `'%'` account is managed, any other account of the same user name is refused.
+- Setup checks the password by logging in as the user (no hash comparison); a failed login aligns it with `ALTER USER ... ACCOUNT UNLOCK`.
+- CI: a separate job `db-mysql` with a version matrix instead of a service in the `db` job, so 13h's changes to `db` do not collide and each version gets its own server.
 
 13e (reversible; details in PR #10 "Decisions made"):
 - M14: an explicit `wts prune --forget-refused`, never with `--yes`. After the 13e review (Codex, blocking) it forgets only what cannot make wts lose a live copy: records of worktrees that no longer exist, and records whose copy is confirmed gone on the recorded engine. That check reads the catalog of the current container by name (engine ID compared, container ID not), and is never a drop.
