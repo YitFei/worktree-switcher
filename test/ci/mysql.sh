@@ -62,7 +62,10 @@ asu <<<"SELECT VERSION(), @@GLOBAL.log_bin, @@GLOBAL.log_bin_trust_function_crea
 step "seed the source: user app owns database app (1000 rows, a view, a trigger, a procedure, a function, an event)"
 APP_PW=$(my pw DEV_DB_URL)
 [[ "$APP_PW" =~ ^[A-Za-z0-9-]+$ ]] || fail "the CI app password must be plain"
-asu <<<"CREATE USER 'app'@'%' IDENTIFIED BY '$APP_PW'; CREATE DATABASE app; GRANT ALL ON app.* TO 'app'@'%';"
+# Binary logging is on in the image, so a user without SUPER can create triggers and stored
+# functions only with log_bin_trust_function_creators = ON (ERROR 1419 otherwise, first CI run):
+# the source's own user needs it as much as wts_app does when it copies them.
+asu <<<"SET GLOBAL log_bin_trust_function_creators = ON; CREATE USER 'app'@'%' IDENTIFIED BY '$APP_PW'; CREATE DATABASE app; GRANT ALL ON app.* TO 'app'@'%';"
 my sql DEV_DB_URL app <<'SQL'
 CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(100) NOT NULL, CHECK (id > 0));
 INSERT INTO items WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n, CONCAT('item ', n) FROM s;
@@ -198,6 +201,13 @@ cd "$TMP/w2"
 expect_fail "root as the admin role" "role root can drop or alter the source database app .*root has global privileges" \
   env WTS_DB_URL="$WTS_CI_SUPERUSER" node "$WTS_CLI" env api --dotenv
 [ "$(copies)" = "2" ] || fail "a copy was created for w2"
+
+step "2f on mysql: with log_bin_trust_function_creators off the restore of the trigger fails; the half copy is dropped, nothing recorded"
+asu <<<"SET GLOBAL log_bin_trust_function_creators = OFF;"
+expect_fail "create while the server refuses the trigger" "create failed .*1419.*the half copy was dropped" node "$WTS_CLI" env api --dotenv
+asu <<<"SET GLOBAL log_bin_trust_function_creators = ON;"
+[ "$(copies)" = "2" ] || fail "a half copy is left"
+ok "rolled back"
 
 step "a wrong admin password is refused by the server (docker mode), not printed, nothing created"
 WRONG="wrong-$RANDOM-pw"
