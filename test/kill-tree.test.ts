@@ -57,12 +57,15 @@ async function until(fn: () => boolean, ms: number): Promise<boolean> {
   return fn();
 }
 
-/** A shell with two children and a grandchild, all sleeping; resolves with every pid once they run. */
+/** A shell with two children (a sleep and a shell) and a grandchild (a sleep), all sleeping; resolves with every pid once they run. */
 async function startTree(): Promise<{ root: number; all: number[]; exited: Promise<unknown> }> {
   const child = spawn("sh", ["-c", 'sleep 300 & sh -c "sleep 300 & wait" & wait'], { stdio: "ignore" });
   const exited = new Promise((r) => child.on("exit", r));
+  // The shell, its sleep, the inner shell and the inner sleep: four processes.
   let all: number[] = [];
-  assert.ok(await until(() => (all = descendants(child.pid!, psTable())).length >= 5, 5000), `the tree started (${all.join(",")})`);
+  const started = await until(() => (all = descendants(child.pid!, psTable())).length >= 4, 5000);
+  if (!started) killTreePosix(child.pid!); // never leave sleeping processes behind (they hold the test runner open)
+  assert.ok(started, `the tree started (${all.join(",")})`);
   return { root: child.pid!, all, exited };
 }
 
