@@ -41,6 +41,15 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+      # mssql (slice 13h): docker mode only (no sqlcmd on the runner). The image's sqlcmd is used by wts
+      # inside the container. MSSQL_SA_PASSWORD is printed by GitHub's docker create line, so it is a
+      # bootstrap that the first mssql step replaces with a random masked one, as for postgres.
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Ci-only-bootstrap-1 # printed by GitHub; dead after the first mssql step
+        ports: ["1433:1433"]
     env:
       DEV_DB_URL: postgresql://app:ci-only-app@localhost:5432/app
       WTS_DB_URL: postgresql://wts_app:ci-only-wts-app@localhost:5432/app
@@ -81,3 +90,29 @@ jobs:
         env:
           WTS_TEST_PG_LIVE: "1"
           WTS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+      # mssql (slice 13h). The server takes a minute to start; the step waits with the bootstrap
+      # password (on stdin and in SQLCMDPASSWORD, never argv), then sets a random masked sa password.
+      - name: mssql - wait for the server, replace the bootstrap sa password with a random masked one
+        shell: bash
+        env:
+          C: ${{ job.services.mssql.id }}
+        run: |
+          set -euo pipefail
+          sq() { docker exec -i -e SQLCMDPASSWORD "$C" /opt/mssql-tools18/bin/sqlcmd -S tcp:127.0.0.1,1433 -U sa -d master -C -b -x -h -1 -W -i /dev/stdin; }
+          for i in $(seq 90); do
+            if echo "SELECT 1;" | SQLCMDPASSWORD=Ci-only-bootstrap-1 sq >/dev/null 2>&1; then break; fi
+            [ "$i" -lt 90 ] || { echo "the mssql server did not start" >&2; docker logs "$C" | tail -30; exit 1; }
+            sleep 2
+          done
+          pw="Aa1-$(openssl rand -hex 24)"
+          echo "::add-mask::$pw"
+          printf "ALTER LOGIN [sa] WITH PASSWORD = N'%s';" "$pw" | SQLCMDPASSWORD=Ci-only-bootstrap-1 sq
+          if echo "SELECT 1;" | SQLCMDPASSWORD=Ci-only-bootstrap-1 sq >/dev/null 2>&1; then echo "the bootstrap password still works" >&2; exit 1; fi
+          echo "ok: the bootstrap password is refused"
+          echo "WTS_CI_MS_SUPERUSER=Server=localhost,1433;Database=master;User Id=sa;Password=$pw;TrustServerCertificate=True" >> "$GITHUB_ENV"
+      - name: wts against mssql (add, 7n refusals, setup twice, BACKUP/RESTORE copy, owner, G1, prune, wrong password)
+        run: bash test/ci/mssql.sh
+        env:
+          MS_DEV_DB_URL: Server=localhost,1433;Database=app;User Id=app;Password=Ci-only-App-1;TrustServerCertificate=True
+          WTS_MS_DB_URL: Server=localhost,1433;Database=app;User Id=wts_app;Password=Ci-only-Wts-App-1;TrustServerCertificate=True
+          WTS_TEST_MS_CONTAINER: ${{ job.services.mssql.id }}

@@ -11,6 +11,15 @@
 // environment except the ones wts passes (review M13).
 import { execFileSync } from "node:child_process";
 
+/**
+ * Variables of a container's own environment that a database client tool reads (connection,
+ * password, startup script, driver config): postgres PG* (13d review M13), sqlcmd SQLCMD* (SQLCMDINI
+ * runs a script at start, SQLCMDSERVER/SQLCMDUSER/SQLCMDDBNAME pick the target) and the ODBC
+ * driver's ODBC* (13h). A tool in the container starts with them cleared (`env -u`), except the
+ * ones wts passes with -e.
+ */
+export const TOOL_ENV = /^(PG|SQLCMD|ODBC)/i;
+
 /** The variables that choose or configure the Docker endpoint. -H is passed instead. */
 export const DOCKER_ENDPOINT_ENV = /^DOCKER_(HOST|CONTEXT|CONFIG|TLS|TLS_VERIFY|CERT_PATH)$/i;
 
@@ -81,11 +90,11 @@ export interface DockerIds {
   containerId: string;
 }
 
-/** Where a tool runs in docker mode: the container, the checked endpoint, its IDs, and the container's PG* names to clear. */
+/** Where a tool runs in docker mode: the container, the checked endpoint, its IDs, and the container's tool variable names to clear. */
 export interface DockerTarget extends DockerIds {
   container: string;
   endpoint: string;
-  /** PG* variables of the container's own environment; cleared with `env -u` unless wts passes them. */
+  /** Tool variables (TOOL_ENV) of the container's own environment; cleared with `env -u` unless wts passes them. */
   unset: string[];
 }
 
@@ -114,7 +123,7 @@ export function dockerTarget(container: string, env: NodeJS.ProcessEnv = process
     // engineOnly: a read-only existence check after a recreate (prune --forget-refused), never a drop.
     if (!opts.engineOnly && expect.containerId !== c.id) throw new DockerMismatch(`container ${container} is not the one the copy was made in (id ${short(c.id)}, recorded ${short(expect.containerId)})`); // guard:G5.4
   }
-  return { container, endpoint, engineId, containerId: c.id, unset: c.envNames.filter((n) => /^PG/i.test(n)) };
+  return { container, endpoint, engineId, containerId: c.id, unset: c.envNames.filter((n) => TOOL_ENV.test(n)) };
 }
 
 function short(id: string | undefined): string {
