@@ -72,6 +72,7 @@ INSERT dbo.items SELECT i, N'item ' + CAST(i AS nvarchar(10)) FROM n;
 EXEC (N'CREATE VIEW dbo.first_items AS SELECT * FROM dbo.items WHERE id <= 10');
 SQL
 ms sum MS_DEV_DB_URL
+bash "$HERE/mssql-explore.sh" # TEMPORARY
 BEFORE=$(source_sum)
 [[ "$BEFORE" =~ ^[0-9a-f]{64}$ ]] || fail "source checksum is empty or malformed"
 echo "source checksum: $BEFORE"
