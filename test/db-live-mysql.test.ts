@@ -162,8 +162,7 @@ test("G1 probe against real grants: wts_app passes; root, ALL on the source, a c
   assert.match((await mysql.canDropSource(as("wts_live_role", true), "app")) ?? "", /has a role/);
   // Dynamic privileges are in the user's own answer too, so deny by default covers them.
   assert.match((await mysql.canDropSource(as("wts_live_dyn"), "app")) ?? "", /global privileges \(SYSTEM_VARIABLES_ADMIN\)/);
-  const own = parseProbe((await q(conn("WTS_DB_URL"), sql.probe("app"))).trim().split("
-").map((l) => l.split("	")));
+  const own = parseProbe((await q(conn("WTS_DB_URL"), sql.probe("app"))).trim().split("\n").map((l) => l.split("\t")));
   assert.ok(own.grants.some((g) => g.level === "global" && g.privilege === "SHOW_ROUTINE"), "wts_app sees its own SHOW_ROUTINE");
   // The probe's inference holds on the server: the pattern really covers app.
   await q(as("wts_live_pattern"), "CREATE TABLE app.wts_live_pwn (x INT); DROP TABLE app.wts_live_pwn;");
