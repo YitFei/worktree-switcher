@@ -73,9 +73,10 @@ EXEC (N'CREATE VIEW dbo.first_items AS SELECT * FROM dbo.items WHERE id <= 10');
 SQL
 ms sum MS_DEV_DB_URL
 bash "$HERE/mssql-explore.sh" # TEMPORARY
-BEFORE=$(source_sum)
-[[ "$BEFORE" =~ ^[0-9a-f]{64}$ ]] || fail "source checksum is empty or malformed"
-echo "source checksum: $BEFORE"
+SEEDED=$(source_sum)
+[[ "$SEEDED" =~ ^[0-9a-f]{64}$ ]] || fail "source checksum is empty or malformed"
+cp "$TMP/sum.db" "$TMP/seeded.db"
+echo "source checksum after the seed: $SEEDED"
 
 step "fixture repo with one dev server and no wts.json"
 FIX="$TMP/fixture"
@@ -136,6 +137,15 @@ wts db setup --superuser-env WTS_CI_MS_SUPERUSER --no-save-env | tee "$TMP/setup
 ! grep -Eq '^  (created|granted|aligned|saved|set) ' "$TMP/setup2.txt" || fail "the second run changed something"
 [ "$(grep -c '^  unchanged ' "$TMP/setup2.txt")" -ge 5 ] || fail "the second run reports unchanged steps"
 ok "second run: only unchanged (plus the ok checks and the hardening warning)"
+
+step "setup's only change to the source: the user wts_app (for db_backupoperator); then the baseline for the rest"
+BEFORE=$(source_sum)
+[[ "$BEFORE" =~ ^[0-9a-f]{64}$ ]] || fail "source checksum is empty or malformed"
+diff "$TMP/seeded.db" "$TMP/sum.db" | tee "$TMP/setup.diff" || true
+[ "$(grep -c '^[<>]' "$TMP/setup.diff")" = "1" ] && grep -Eq '^> user\|wts_app\|S\|0x[0-9A-F]+$' "$TMP/setup.diff" || fail "setup changed more in the source than adding user wts_app"
+asa app <<<"SELECT CONCAT('roles of wts_app in app: ', STRING_AGG(r.name, ',')) FROM sys.database_role_members m JOIN sys.database_principals u ON u.principal_id = m.member_principal_id JOIN sys.database_principals r ON r.principal_id = m.role_principal_id WHERE u.name = N'wts_app';" | tee "$TMP/roles.txt"
+grep -qx "roles of wts_app in app: db_backupoperator" "$TMP/roles.txt" || fail "wts_app has only db_backupoperator in app"
+echo "source checksum (baseline): $BEFORE"
 
 step "the login marker: on the user wts_app in master, and setup's login has only its own rights"
 asa master <<<"SELECT CAST(e.value AS nvarchar(200)) FROM sys.extended_properties e JOIN sys.database_principals u ON e.class = 4 AND e.major_id = u.principal_id WHERE u.name = N'wts_app' AND e.name = N'wts_role';" | tee "$TMP/marker.txt"
