@@ -131,7 +131,8 @@ ok "logins app and wts_taken unchanged, nothing created"
 
 step "wts db setup, first run"
 wts db setup --superuser-env WTS_CI_MS_SUPERUSER --no-save-env | tee "$TMP/setup1.txt"
-grep -q "created login wts_app (its wts login marker and source app in master)" "$TMP/setup1.txt" || fail "first run creates wts_app with its source"
+grep -q "created login wts_app (its wts login marker in master)" "$TMP/setup1.txt" || fail "first run creates wts_app"
+grep -q "recorded source app for wts_app on master.dbo.wts_clone_v1" "$TMP/setup1.txt" || fail "first run records the source on the clone procedure"
 grep -q "created procedures master.dbo.wts_clone_v1 and wts_drop_v1" "$TMP/setup1.txt" || fail "first run creates the procedures (7p)"
 grep -q "granted EXECUTE on wts_clone_v1 to wts_app" "$TMP/setup1.txt" && grep -q "granted EXECUTE on wts_drop_v1 to wts_app" "$TMP/setup1.txt" || fail "first run grants EXECUTE on both"
 grep -q "check as wts_app: cannot drop or alter app: ok" "$TMP/setup1.txt" || fail "G1 check"
@@ -140,7 +141,7 @@ grep -q "warning: login app owns app" "$TMP/setup1.txt" || fail "the hardening w
 step "wts db setup, second run: every step unchanged"
 wts db setup --superuser-env WTS_CI_MS_SUPERUSER --no-save-env | tee "$TMP/setup2.txt"
 ! grep -Eq '^  (created|granted|aligned|saved|set|recorded) ' "$TMP/setup2.txt" || fail "the second run changed something"
-[ "$(grep -c '^  unchanged ' "$TMP/setup2.txt")" -ge 4 ] && grep -q "unchanged procedures master.dbo.wts_clone_v1 and wts_drop_v1" "$TMP/setup2.txt" || fail "the second run reports unchanged steps"
+[ "$(grep -c '^  unchanged ' "$TMP/setup2.txt")" -ge 5 ] && grep -q "unchanged source app of wts_app on master.dbo.wts_clone_v1" "$TMP/setup2.txt" && grep -q "unchanged procedures master.dbo.wts_clone_v1 and wts_drop_v1" "$TMP/setup2.txt" || fail "the second run reports unchanged steps"
 ok "second run: only unchanged (plus the ok checks and the hardening warning)"
 
 step "setup changes nothing in the source (7p: no user for wts_app there); this is the baseline"
@@ -150,12 +151,13 @@ diff "$TMP/seeded.db" "$TMP/sum.db" || fail "setup changed the source"
 [ "$BEFORE" = "$SEEDED" ] || fail "setup changed the source's rows"
 echo "source checksum (baseline, same as after the seed): $BEFORE"
 
-step "the login: its marker and recorded source on its user in master; no server right but CONNECT SQL"
+step "the login: its marker on its user in master, its source recorded on wts_clone_v1; no server right but CONNECT SQL"
 asa master <<<"SELECT CONCAT(e.name COLLATE DATABASE_DEFAULT, '=', CAST(e.value AS nvarchar(200))) FROM sys.extended_properties e JOIN sys.database_principals u ON e.class = 4 AND e.major_id = u.principal_id WHERE u.name = N'wts_app' ORDER BY e.name;
 SELECT CONCAT('server rights: ', STRING_AGG(p.permission_name COLLATE DATABASE_DEFAULT, ',')) FROM sys.server_permissions p JOIN sys.server_principals s ON s.principal_id = p.grantee_principal_id WHERE s.name = N'wts_app';
 SELECT CONCAT('server roles: ', COUNT(*)) FROM sys.server_role_members m JOIN sys.server_principals s ON s.principal_id = m.member_principal_id WHERE s.name = N'wts_app';" | tee "$TMP/login.txt"
 grep -qxF 'wts_role=wts-role:v1:{"role":"wts_app","by":"wts db setup"}' "$TMP/login.txt" || fail "login marker"
-grep -qx 'wts_source=app' "$TMP/login.txt" || fail "recorded source"
+asa master <<<"SELECT CONCAT('recorded source: ', CAST(e.value AS nvarchar(200))) FROM sys.extended_properties e WHERE e.class = 1 AND e.major_id = OBJECT_ID(N'dbo.wts_clone_v1') AND e.minor_id = 0 AND e.name = N'wts_source:' + CONVERT(nvarchar(200), SUSER_SID(N'wts_app'), 1);" | tee -a "$TMP/login.txt"
+grep -qx 'recorded source: app' "$TMP/login.txt" || fail "the source is recorded on wts_clone_v1 for wts_app's SID"
 grep -qx 'server rights: CONNECT SQL' "$TMP/login.txt" && grep -qx 'server roles: 0' "$TMP/login.txt" || fail "wts_app has a server right or role beyond CONNECT SQL (no CREATE ANY DATABASE, 7p)"
 
 step "the procedures (7p): both signed, the certificate without a private key, the signer a certificate login with only CONTROL SERVER"
@@ -250,12 +252,12 @@ if [ "$EAO" -eq 0 ]; then EAO_RESULT="NOT refused: a procedure WITH EXECUTE AS O
 echo "B2 via EXECUTE AS OWNER in its copy: $EAO_RESULT"
 asa "$COPY" <<<"IF OBJECT_ID(N'dbo.ci_eao') IS NOT NULL DROP PROCEDURE dbo.ci_eao;"
 SRCX=0
-out=$(as_app master 2>&1 <<<"EXEC sys.sp_updateextendedproperty @name = N'wts_source', @value = N'msdb', @level0type = N'USER', @level0name = N'wts_app';") || SRCX=$?
+out=$(as_app master 2>&1 <<<"DECLARE @n sysname = N'wts_source:' + CONVERT(nvarchar(200), SUSER_SID(), 1); EXEC sys.sp_updateextendedproperty @name = @n, @value = N'msdb', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'PROCEDURE', @level1name = N'wts_clone_v1';") || SRCX=$?
 echo "$out" | sed 's/^/    | /'
 if [ "$SRCX" -eq 0 ]; then SRCX_RESULT="NOT refused: wts_app changed its own recorded source"; else SRCX_RESULT="refused (exit $SRCX)"; fi
 echo "wts_app changes its own recorded source: $SRCX_RESULT"
-asa master <<<"SELECT CAST(e.value AS nvarchar(200)) FROM sys.extended_properties e JOIN sys.database_principals u ON e.class = 4 AND e.major_id = u.principal_id WHERE u.name = N'wts_app' AND e.name = N'wts_source';" | tee "$TMP/src2.txt"
-grep -qx "app" "$TMP/src2.txt" || SRCX_RESULT="$SRCX_RESULT; the recorded source is now $(cat "$TMP/src2.txt")"
+asa master <<<"SELECT CONCAT('recorded source: ', CAST(e.value AS nvarchar(200))) FROM sys.extended_properties e WHERE e.class = 1 AND e.major_id = OBJECT_ID(N'dbo.wts_clone_v1') AND e.minor_id = 0 AND e.name = N'wts_source:' + CONVERT(nvarchar(200), SUSER_SID(N'wts_app'), 1);" | tee "$TMP/src2.txt"
+grep -qx "recorded source: app" "$TMP/src2.txt" || SRCX_RESULT="$SRCX_RESULT; the recorded source is now $(cat "$TMP/src2.txt")"
 
 step "the procedures refuse: another source, a system database, a taken or odd name, a source or foreign database to drop"
 asa master <<SQL

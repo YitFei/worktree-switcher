@@ -70,7 +70,7 @@ test("no statement uses \"...\" (QUOTED_IDENTIFIER), and every system object is 
 
 test("no line of a statement starts with a value: a payload can never become GO or a :command", () => {
   for (const s of statements()) {
-    for (const line of s.split("\n")) assert.match(line, /^(SET |SELECT |USE \[|IF |BEGIN |ELSE |EXEC |CREATE |ALTER |GRANT |COMMIT |ADD SIGNATURE )/, line);
+    for (const line of s.split("\n")) assert.match(line, /^(SET |SELECT |USE \[|IF |BEGIN |ELSE |EXEC |CREATE |ALTER |GRANT |COMMIT |ADD SIGNATURE |DECLARE @n sysname = N'wts_source:' )/, line);
   }
 });
 
@@ -276,7 +276,7 @@ test("7p: a clone that fails after BACKUP names its backup file before the error
 });
 
 test("7p: the clone procedure's text is pinned; it takes no path, refuses odd names, other sources, taken copies, and never makes the caller dbo", () => {
-  assert.equal(CLONE_HASH, "4BB06B7DCC77D37D95EA9A3C8D0E19E57DC23BE1EA93B28B0BC61670739B4120");
+  assert.equal(CLONE_HASH, "1AA457E852702C524C017C27052884354A2F959C9DE5ADA574786B9CE1A77A5A");
   assert.ok(!/[^\x20-\x7e]/.test(CLONE_PROC), "one line of printable ASCII");
   assert.match(CLONE_PROC, /^CREATE PROCEDURE \[dbo\]\.\[wts_clone_v1\] @source nvarchar\(256\), @copy nvarchar\(256\), @marker nvarchar\(4000\) AS BEGIN /);
   for (const r of [
@@ -284,7 +284,7 @@ test("7p: the clone procedure's text is pinned; it takes no path, refuses odd na
     /@copy COLLATE Latin1_General_100_BIN2 LIKE N'%\[\^A-Za-z0-9_\$\.-\]%'/,
     /@marker COLLATE Latin1_General_100_BIN2 LIKE N'%\[\^ -~\]%'/,
     /SUSER_SNAME\(\) <> @caller/,
-    /e\.name = N'wts_source' WHERE u\.sid = @sid; IF @rec IS NULL OR @rec COLLATE Latin1_General_100_BIN2 <> @source COLLATE Latin1_General_100_BIN2/,
+    /FROM sys\.extended_properties e WHERE e\.class = 1 AND e\.major_id = @@PROCID AND e\.minor_id = 0 AND e\.name = N'wts_source:' \+ CONVERT\(nvarchar\(200\), @sid, 1\); IF @rec IS NULL OR @rec COLLATE Latin1_General_100_BIN2 <> @source COLLATE Latin1_General_100_BIN2/,
     /d\.database_id > 4 AND d\.name NOT IN \(N'master', N'model', N'msdb', N'tempdb'\) AND d\.state = 0 AND d\.source_database_id IS NULL/,
     /IF DB_ID\(@copy\) IS NOT NULL OR @copy IN \(N'master', N'model', N'msdb', N'tempdb'\) OR @copy = @source/,
     /SET @bak = @dir \+ N'wts-clone-' \+ @copy \+ N'-' \+ LOWER\(CONVERT\(nvarchar\(36\), NEWID\(\)\)\) \+ N'\.bak';/,
@@ -308,13 +308,13 @@ test("7p: the clone procedure's text is pinned; it takes no path, refuses odd na
 });
 
 test("7p: the drop procedure's text is pinned; it drops only a copy cloned for the caller, never a source, with the marker unchanged", () => {
-  assert.equal(DROP_HASH, "9B4719BABA4C9EBA8DE854C2BDF3F6470CD935FF04B8EBD6BF438F15424EAECF");
+  assert.equal(DROP_HASH, "FB321213608A1815239974F104641F3C0EDFB664DF739839D4EA77F0481F99F4");
   assert.ok(!/[^\x20-\x7e]/.test(DROP_PROC));
   for (const r of [
     /^CREATE PROCEDURE \[dbo\]\.\[wts_drop_v1\] @db nvarchar\(256\), @marker nvarchar\(4000\), @force bit AS BEGIN /,
     /@db COLLATE Latin1_General_100_BIN2 LIKE N'%\[\^A-Za-z0-9_\$\.-\]%'/,
     /SUSER_SNAME\(\) <> @caller/,
-    /e\.class = 4 AND e\.name = N'wts_source' AND CAST\(e\.value AS nvarchar\(256\)\) = @db\) BEGIN RAISERROR\(N'wts_drop_v1: refused: it is a source database'/,
+    /e\.class = 1 AND e\.major_id = OBJECT_ID\(N'dbo\.wts_clone_v1'\) AND e\.minor_id = 0 AND e\.name LIKE N'wts_source\[:\]%' AND CAST\(e\.value AS nvarchar\(256\)\) = @db\) BEGIN RAISERROR\(N'wts_drop_v1: refused: it is a source database'/,
     /d\.database_id > 4 AND d\.name NOT IN \(N'master', N'model', N'msdb', N'tempdb'\) AND d\.state = 0 AND d\.source_database_id IS NULL/,
     /SET @p = N'wts-clone:v1:' \+ CONVERT\(nvarchar\(200\), @sid, 1\) \+ N':'; IF @c IS NULL OR LEFT\(@c, LEN\(@p\)\) COLLATE Latin1_General_100_BIN2 <> @p COLLATE Latin1_General_100_BIN2/,
     /IF @o IS NULL OR @o COLLATE Latin1_General_100_BIN2 <> @marker COLLATE Latin1_General_100_BIN2 BEGIN RAISERROR\(N'wts: the marker of the database changed after it was checked; nothing was dropped'/,
@@ -327,6 +327,8 @@ test("7p: the drop procedure's text is pinned; it drops only a copy cloned for t
 
 // ---- wts db setup (8b4, G8, 7n, 7p) ------------------------------------------------------------------
 
+/** The recorded source (7p): a property of wts_clone_v1 named by the login's SID, which the login cannot change. */
+const REC = "DECLARE @n sysname = N'wts_source:' + CONVERT(nvarchar(200), SUSER_SID(N'wts_app'), 1); EXEC sys.sp_addextendedproperty @name = @n, @value = N'app', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'PROCEDURE', @level1name = N'wts_clone_v1';";
 const REQ = { role: "wts_app", password: "Pa55-word-1", source: "app", fromUser: "app", fromEnv: "MS_DEV_DB_URL", nameTemplate: "app_wt_{worktree}" };
 
 /** A SQL Server password hash of `pw` (0x0200, salt, SHA-512 of UTF-16LE password + salt). */
@@ -350,14 +352,16 @@ const PROCS_NONE = "wts|0||0|0||0|||0|||0|0|.";
 const plan = (role: string, facts = FACTS, procs = procRow()) => msSetupPlan(msSetupState(RIGHTS, facts, role, procs, "sa", "app"), REQ);
 const texts = (steps: { status: string; text: string }[]) => steps.map((s) => `${s.status} ${s.text}`);
 
-test("setup (7p): a new login gets its marker and source in one transaction, no server right and no user in the source; then the procedures and EXECUTE", () => {
+test("setup (7p): a new login gets its marker in one transaction, no server right and no user in the source; then the procedures, EXECUTE, and its source recorded on wts_clone_v1", () => {
   const steps = plan(roleRows(null), FACTS, PROCS_NONE);
   assert.deepEqual(texts(steps), [
-    "created created login wts_app (its wts login marker and source app in master)",
+    "created created login wts_app (its wts login marker in master)",
     "created created procedures master.dbo.wts_clone_v1 and wts_drop_v1, signed by certificate wts_clone_v1 (private key removed) and its login wts_clone_v1_signer",
     "granted granted EXECUTE on wts_clone_v1 to wts_app",
     "granted granted EXECUTE on wts_drop_v1 to wts_app",
+    "aligned recorded source app for wts_app on master.dbo.wts_clone_v1",
   ]);
+  assert.equal(steps[4].sql, REC);
   assert.equal(
     steps[0].sql,
     [
@@ -365,7 +369,6 @@ test("setup (7p): a new login gets its marker and source in one transaction, no 
       "CREATE LOGIN [wts_app] WITH PASSWORD = N'Pa55-word-1', DEFAULT_DATABASE = [master], DEFAULT_LANGUAGE = [us_english], CHECK_EXPIRATION = OFF, CHECK_POLICY = ON;",
       "CREATE USER [wts_app] FOR LOGIN [wts_app];",
       `EXEC sys.sp_addextendedproperty @name = N'wts_role', @value = ${literal(roleMarker("wts_app"))}, @level0type = N'USER', @level0name = N'wts_app';`,
-      "EXEC sys.sp_addextendedproperty @name = N'wts_source', @value = N'app', @level0type = N'USER', @level0name = N'wts_app';",
       "COMMIT TRANSACTION;",
     ].join("\n"),
   );
@@ -376,17 +379,18 @@ test("setup (7p): a new login gets its marker and source in one transaction, no 
 test("setup, second run: a marked login with the same password, defaults, source, procedures and grants is all unchanged", () => {
   const steps = plan(roleRows({}));
   assert.ok(steps.every((s) => s.status === "unchanged" && s.sql === undefined), texts(steps).join("\n"));
-  assert.equal(steps.length, 4);
+  assert.equal(steps.length, 5);
+  assert.equal(steps[4].text, "unchanged source app of wts_app on master.dbo.wts_clone_v1");
 });
 
 test("setup: a marked login is aligned (source recorded, enabled, defaults, password) and missing grants added; never revoked", () => {
   const steps = plan(roleRows({ disabled: "1", db: "app", lang: "Deutsch", hash: hashOf("other"), source: "" }), FACTS, procRow({ dGranted: "0" }));
   assert.deepEqual(steps.filter((s) => s.sql).map((s) => s.sql), [
-    "EXEC sys.sp_addextendedproperty @name = N'wts_source', @value = N'app', @level0type = N'USER', @level0name = N'wts_app';",
     "ALTER LOGIN [wts_app] ENABLE;",
     "ALTER LOGIN [wts_app] WITH DEFAULT_DATABASE = [master], DEFAULT_LANGUAGE = [us_english];",
     "ALTER LOGIN [wts_app] WITH PASSWORD = N'Pa55-word-1';",
     "GRANT EXECUTE ON OBJECT::[dbo].[wts_drop_v1] TO [wts_app];",
+    REC,
   ]);
 });
 
@@ -419,6 +423,7 @@ test("decision 7p: setup creates the procedures only when none of their objects 
     "unchanged unchanged procedures master.dbo.wts_clone_v1 and wts_drop_v1 (same text, signed, no private key, wts_clone_v1_signer holds only CONTROL SERVER)",
     "unchanged unchanged EXECUTE on wts_clone_v1 of wts_app",
     "unchanged unchanged EXECUTE on wts_drop_v1 of wts_app",
+    "unchanged unchanged source app of wts_app on master.dbo.wts_clone_v1",
   ]);
   for (const [procs, why] of [
     [procRow({ cHash: "00" }), /the text of wts_clone_v1 differs/],
@@ -460,6 +465,7 @@ test("G8 (7p): setup emits only rule 3's statements and exactly the 7p statement
     /^ALTER CERTIFICATE \[wts_clone_v1\] REMOVE PRIVATE KEY;$/,
     /^CREATE LOGIN \[wts_clone_v1_signer\] FROM CERTIFICATE \[wts_clone_v1\];$/,
     /^GRANT CONTROL SERVER TO \[wts_clone_v1_signer\];$/,
+    new RegExp(`^${esc(REC)}$`),
     /^GRANT EXECUTE ON OBJECT::\[dbo\]\.\[wts_clone_v1\] TO \[wts_app\];$/,
     /^GRANT EXECUTE ON OBJECT::\[dbo\]\.\[wts_drop_v1\] TO \[wts_app\];$/,
   ];
@@ -471,7 +477,7 @@ test("G8 (7p): setup emits only rule 3's statements and exactly the 7p statement
       continue;
     }
     assert.doesNotMatch(code(s), /\bDROP\b|\bREVOKE\b|\bDENY\b|\bALTER\s+DATABASE\b|\bOWNER\b|\bAUTHORIZATION\b|\bIMPERSONATE\b|\bCONTROL\b|\bsysadmin\b|\bdb_owner\b|\bEXECUTE\s+AS\b|\bTRUSTWORTHY\b|\bBACKUP\b|\bRESTORE\b|\bdb_backupoperator\b|\bCREATE ANY DATABASE\b/i, s);
-    assert.match(s, /^(SELECT |USE \[|IF HAS_DBACCESS\(|ELSE SELECT |BEGIN TRANSACTION;$|COMMIT TRANSACTION;$|CREATE LOGIN \[wts_app\] WITH PASSWORD |CREATE USER \[wts_app\] FOR LOGIN \[wts_app\];$|EXEC sys\.sp_addextendedproperty @name = N'wts_(role|source)'|ALTER LOGIN \[wts_app\] (ENABLE;|WITH ))/, s);
+    assert.match(s, /^(SELECT |USE \[|IF HAS_DBACCESS\(|ELSE SELECT |BEGIN TRANSACTION;$|COMMIT TRANSACTION;$|CREATE LOGIN \[wts_app\] WITH PASSWORD |CREATE USER \[wts_app\] FOR LOGIN \[wts_app\];$|EXEC sys\.sp_addextendedproperty @name = N'wts_role'|ALTER LOGIN \[wts_app\] (ENABLE;|WITH ))/, s);
   }
   assert.equal(seen.size, sevenP.length, "every 7p statement was emitted");
 });

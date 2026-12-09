@@ -39,6 +39,8 @@ const MARKER_NAME = "wts_owner";
 const CLONE_NAME = "wts_clone";
 const ROLE_MARKER_NAME = "wts_role";
 const SOURCE_NAME = "wts_source";
+/** The recorded source's property name on wts_clone_v1 for the login whose SID is `sid` (T-SQL). */
+const sourceKey = (sid: string) => `N'${SOURCE_NAME}:' + CONVERT(nvarchar(200), ${sid}, 1)`;
 /** Decision 7p: the two procedures in master, the certificate that signs both, and the login made from it. */
 export const CLONE = "wts_clone_v1";
 export const DROP = "wts_drop_v1";
@@ -339,7 +341,7 @@ const refusal = (proc: string, why: string) => `BEGIN RAISERROR(N'${proc}: refus
 /** The checks both procedures start with: plain names, and a session that runs as the login that connected. */
 const plainName = (v: string) => `${v} IS NULL OR LEN(${v}) = 0 OR LEN(${v}) > 128 OR ${v} ${BIN} LIKE N'%[^A-Za-z0-9_$.-]%'`;
 const SESSION_CHECK = (proc: string) => `IF @caller IS NULL OR @sid IS NULL OR SUSER_SNAME() <> @caller ${refusal(proc, "the session does not run as the login that connected")}`;
-const RECORDED_SOURCE = `SELECT @rec = CAST(e.value AS nvarchar(256)) FROM sys.database_principals u JOIN sys.extended_properties e ON e.class = 4 AND e.major_id = u.principal_id AND e.name = N'${SOURCE_NAME}' WHERE u.sid = @sid;`;
+const RECORDED_SOURCE = `SELECT @rec = CAST(e.value AS nvarchar(256)) FROM sys.extended_properties e WHERE e.class = 1 AND e.major_id = @@PROCID AND e.minor_id = 0 AND e.name = ${sourceKey("@sid")};`;
 
 /**
  * wts_clone_v1 (7p), one line of printable ASCII (sent as one N'' literal, so no line can start
@@ -402,7 +404,7 @@ export const DROP_PROC = [
   "DECLARE @caller sysname = ORIGINAL_LOGIN(); DECLARE @sid varbinary(85) = SUSER_SID(ORIGINAL_LOGIN()); DECLARE @o nvarchar(4000); DECLARE @c nvarchar(400); DECLARE @p nvarchar(400); DECLARE @q nvarchar(max);",
   `IF ${plainName("@db")} OR @marker IS NULL ${refusal(DROP, "not a plain database name")}`,
   SESSION_CHECK(DROP),
-  `IF EXISTS (SELECT 1 FROM sys.extended_properties e WHERE e.class = 4 AND e.name = N'${SOURCE_NAME}' AND CAST(e.value AS nvarchar(256)) = @db) ${refusal(DROP, "it is a source database")}`,
+  `IF EXISTS (SELECT 1 FROM sys.extended_properties e WHERE e.class = 1 AND e.major_id = OBJECT_ID(N'dbo.${CLONE}') AND e.minor_id = 0 AND e.name LIKE N'${SOURCE_NAME}[:]%' AND CAST(e.value AS nvarchar(256)) = @db) ${refusal(DROP, "it is a source database")}`,
   `IF NOT EXISTS (SELECT 1 FROM sys.databases d WHERE d.name = @db AND d.database_id > 4 AND d.name NOT IN ${SYSTEM} AND d.state = 0 AND d.source_database_id IS NULL) ${refusal(DROP, "not an online user database")}`,
   `SET @q = N'SELECT @o = CAST(e.value AS nvarchar(4000)) FROM ' + QUOTENAME(@db) + N'.sys.extended_properties e WHERE e.class = 0 AND e.name = N''${MARKER_NAME}''; SELECT @c = CAST(e.value AS nvarchar(400)) FROM ' + QUOTENAME(@db) + N'.sys.extended_properties e WHERE e.class = 0 AND e.name = N''${CLONE_NAME}'''; EXEC sys.sp_executesql @q, N'@o nvarchar(4000) OUTPUT, @c nvarchar(400) OUTPUT', @o = @o OUTPUT, @c = @c OUTPUT;`,
   "SET @p = N'wts-clone:v1:' + CONVERT(nvarchar(200), @sid, 1) + N':';",
@@ -434,8 +436,8 @@ export const setupSql = {
     ].join("\n"),
   /**
    * The login, or no first row: disabled|default database|default language|password hash|server
-   * roles|server rights other than CONNECT SQL|the login marker|the recorded source (both on its user
-   * in master). Then, in the source: the user mapped to the login, or "".
+   * roles|server rights other than CONNECT SQL|the login marker (on its user in master)|the recorded
+   * source (on wts_clone_v1, "" before it exists). Then, in the source: the user mapped to the login, or "".
    */
   role: (role: string, source: string) =>
     [
@@ -446,9 +448,8 @@ export const setupSql = {
         "COALESCE(CONVERT(nvarchar(max), l.password_hash, 1), N'')",
         list("r.name", "FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id WHERE m.member_principal_id = sp.principal_id"),
         list("p.permission_name", "FROM sys.server_permissions p WHERE p.grantee_principal_id = sp.principal_id AND p.state IN (N'G', N'W') AND p.permission_name <> N'CONNECT SQL'"),
-        ...[ROLE_MARKER_NAME, SOURCE_NAME].map(
-          (name) => `COALESCE((SELECT CAST(e.value AS nvarchar(4000)) FROM sys.database_principals u JOIN sys.extended_properties e ON e.class = 4 AND e.major_id = u.principal_id AND e.name = N'${name}' WHERE u.sid = sp.sid AND u.name = sp.name), N'')`,
-        ),
+        `COALESCE((SELECT CAST(e.value AS nvarchar(4000)) FROM sys.database_principals u JOIN sys.extended_properties e ON e.class = 4 AND e.major_id = u.principal_id AND e.name = N'${ROLE_MARKER_NAME}' WHERE u.sid = sp.sid AND u.name = sp.name), N'')`,
+        `COALESCE((SELECT CAST(e.value AS nvarchar(256)) FROM sys.extended_properties e WHERE e.class = 1 AND e.major_id = OBJECT_ID(N'dbo.${CLONE}', N'P') AND e.minor_id = 0 AND e.name = ${sourceKey("sp.sid")}), N'')`,
       )} FROM sys.server_principals sp LEFT JOIN sys.sql_logins l ON l.principal_id = sp.principal_id WHERE sp.name = ${literal(role)};`,
       `USE ${ident(source)};`,
       `${row(`COALESCE((SELECT u.name FROM sys.database_principals u WHERE u.sid = SUSER_SID(${literal(role)})), N'')`)};`,
@@ -482,21 +483,25 @@ export const setupSql = {
   },
 
   /**
-   * The login, its user in master, the login marker (7n) and the recorded source (7p) on that user,
-   * in one transaction. Only a sysadmin, or a principal with ALTER on that user in master, can set
-   * them, so the login cannot change its own source. The password goes inside the statement over the
-   * connection (7i). No server right, no user in the source: the procedures do the copying (7p).
+   * The login, its user in master and the login marker (7n) on that user, in one transaction. The
+   * password goes inside the statement over the connection (7i). No server right, no user in the
+   * source: the procedures do the copying (7p).
    */
-  createLogin: (role: string, password: string, source: string) =>
+  createLogin: (role: string, password: string) =>
     [
       "BEGIN TRANSACTION;",
       `CREATE LOGIN ${ident(role)} WITH PASSWORD = ${literal(password)}, DEFAULT_DATABASE = [master], DEFAULT_LANGUAGE = [us_english], CHECK_EXPIRATION = OFF, CHECK_POLICY = ON;`,
       `CREATE USER ${ident(role)} FOR LOGIN ${ident(role)};`,
       `EXEC sys.sp_addextendedproperty @name = N'${ROLE_MARKER_NAME}', @value = ${literal(roleMarker(role))}, @level0type = N'USER', @level0name = ${literal(role)};`,
-      setupSql.recordSource(role, source),
       "COMMIT TRANSACTION;",
     ].join("\n"),
-  recordSource: (role: string, source: string) => `EXEC sys.sp_addextendedproperty @name = N'${SOURCE_NAME}', @value = ${literal(source)}, @level0type = N'USER', @level0name = ${literal(role)};`,
+  /**
+   * The source the login may copy (7p), as a property of wts_clone_v1 named by the login's SID: the
+   * login holds only EXECUTE there, so it cannot change it (a property on its own user it could,
+   * verified in CI).
+   */
+  recordSource: (role: string, source: string) =>
+    `DECLARE @n sysname = ${sourceKey(`SUSER_SID(${literal(role)})`)}; EXEC sys.sp_addextendedproperty @name = @n, @value = ${literal(source)}, @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'PROCEDURE', @level1name = N'${CLONE}';`,
   enable: (role: string) => `ALTER LOGIN ${ident(role)} ENABLE;`,
   alignDefaults: (role: string) => `ALTER LOGIN ${ident(role)} WITH DEFAULT_DATABASE = [master], DEFAULT_LANGUAGE = [us_english];`,
   alignPassword: (role: string, password: string) => `ALTER LOGIN ${ident(role)} WITH PASSWORD = ${literal(password)};`,
@@ -530,7 +535,7 @@ interface MsLogin {
   /** Server rights other than CONNECT SQL. */
   serverRights: string[];
   marker: string;
-  /** The source recorded on its user in master, or "". */
+  /** The source recorded for it on wts_clone_v1, or "". */
   source: string;
 }
 
@@ -616,9 +621,10 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   const refuse = (why: string) => new WtsError(`wts db setup: login ${role} ${why}; setup never adopts such a login and never revokes anything. Use another login: remove the admin variable (setup then makes wts_${source}) or name another user in it`, 2);
   const procs = procSteps(s.procs, role);
+  const record: SetupStep = { status: "aligned", text: `recorded source ${source} for ${role} on master.dbo.${CLONE}`, sql: setupSql.recordSource(role, source) };
   if (s.login === null) {
-    steps.push({ status: "created", text: `created login ${role} (its wts login marker and source ${source} in master)`, sql: setupSql.createLogin(role, req.password, source) });
-    return [...steps, ...procs];
+    steps.push({ status: "created", text: `created login ${role} (its wts login marker in master)`, sql: setupSql.createLogin(role, req.password) });
+    return [...steps, ...procs, record];
   }
   const l = s.login;
   // Decision 7n: only a login setup created is ever changed. The admin variable comes from an
@@ -633,12 +639,11 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   if (l.source !== "" && l.source !== source) throw refuse(`is set up for source ${l.source}; one login copies one source`); // guard:G8.4
 
   const changed: string[] = [];
-  if (l.source === "") steps.push({ status: "aligned", text: `recorded source ${source} for ${role}`, sql: setupSql.recordSource(role, source) }), changed.push("source");
   if (l.disabled) steps.push({ status: "aligned", text: `enabled login ${role}`, sql: setupSql.enable(role) }), changed.push("enabled");
   if (!same(l.defaultDb, "master") || !same(l.defaultLanguage, "us_english")) steps.push({ status: "aligned", text: `aligned login ${role}: default database master, language us_english`, sql: setupSql.alignDefaults(role) }), changed.push("defaults");
   if (!mssqlHashMatches(l.hash, req.password)) steps.push({ status: "aligned", text: `aligned the password of ${role}`, sql: setupSql.alignPassword(role, req.password) }), changed.push("password");
-  if (changed.length === 0) steps.push({ status: "unchanged", text: `unchanged login ${role} (enabled, default database and language, password, source ${source})` });
-  return [...steps, ...procs];
+  if (changed.length === 0) steps.push({ status: "unchanged", text: `unchanged login ${role} (enabled, default database and language, password)` });
+  return [...steps, ...procs, l.source === "" ? record : { status: "unchanged", text: `unchanged source ${source} of ${role} on master.dbo.${CLONE}` }];
 }
 
 /**
@@ -685,11 +690,9 @@ export function msPrintSql(req: Omit<SetupRequest, "password">): string[] {
     setupSql.facts(source, req.fromUser),
     setupSql.role(role, source),
     setupSql.procs(role),
-    `-- when login ${role} does not exist (created with its wts login marker and source, in one transaction; no server right, no user in ${source}):`,
-    setupSql.createLogin(role, pw, source),
-    `-- when it exists and carries the wts login marker but no recorded source (a login without the marker, in a server role, with a server right, owning ${source}, with a user there or set up for another source is refused, never changed):`,
-    setupSql.recordSource(role, source),
-    "-- when it is disabled:",
+    `-- when login ${role} does not exist (created with its wts login marker, in one transaction; no server right, no user in ${source}):`,
+    setupSql.createLogin(role, pw),
+    `-- when it exists, a login without the marker, in a server role, with a server right, owning ${source}, with a user there or set up for another source is refused, never changed; else, when it is disabled:`,
     setupSql.enable(role),
     "-- when its default database or language is not master / us_english:",
     setupSql.alignDefaults(role),
@@ -700,6 +703,8 @@ export function msPrintSql(req: Omit<SetupRequest, "password">): string[] {
     "-- when not granted yet:",
     setupSql.grantExecute(CLONE, role),
     setupSql.grantExecute(DROP, role),
+    `-- when no source is recorded for ${role} on ${CLONE} yet (one login copies one source):`,
+    setupSql.recordSource(role, source),
     `-- then, as ${role} (the same probe create runs); it must say "cannot drop":`,
     sql.probe(source),
   ];
