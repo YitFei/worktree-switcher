@@ -490,7 +490,7 @@ throwaway server and a throwaway source `app`, never a database you care about.
    Server wts uses docker mode only.
 2. **Make the source**, as the server's superuser (`psql`, `mysql` or `sqlcmd` inside the container),
    a user `app` that owns a database `app` with a table and a few rows. PostgreSQL:
-   `CREATE ROLE app LOGIN PASSWORD '<app-pw>'; CREATE DATABASE app OWNER app;`. MySQL:
+   `CREATE ROLE app LOGIN PASSWORD '<app-pw>'; CREATE DATABASE app OWNER app;` (one statement per `-c`, or in an interactive `psql`: two statements in one `-c` run as one transaction and `CREATE DATABASE` fails). MySQL:
    `CREATE USER 'app'@'%' IDENTIFIED BY '<app-pw>'; CREATE DATABASE app; GRANT ALL ON app.* TO 'app'@'%';`.
    SQL Server: `CREATE LOGIN app WITH PASSWORD = '<app-pw>'; CREATE DATABASE app; ALTER AUTHORIZATION ON DATABASE::app TO app;`.
 3. **Point `DEV_DB_URL` at it** (`mysql://app:<app-pw>@localhost:3306/app`,
@@ -508,7 +508,7 @@ throwaway server and a throwaway source `app`, never a database you care about.
 6. **Set up.** On Windows: `wts db setup --superuser-env WTS_SUPERUSER`; setup saves `WTS_DB_URL` for
    you. Elsewhere first set `WTS_DB_URL` yourself (the `from` format, user `wts_app`, a password you
    pick) and add `--no-save-env`. You will see the role created and granted and
-   `check as wts_app: cannot drop or alter app: ok`. Run it again: every line says `unchanged`.
+   `check as wts_app: cannot drop or alter app: ok`. Run it again: every change line says `unchanged`.
 7. **Create a copy.** `wts switch` in a worktree. You will see `created db (...)`, and in the server a new database
    `app_<worktree>` with the source's rows; a second worktree gets its own.
 8. **Change the copy.** Insert a row through `{db.url}` (`wts env api` shows it): the source and the
