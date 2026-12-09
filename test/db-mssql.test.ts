@@ -52,7 +52,7 @@ test("the marker of a worktree path with payloads is one literal of printable AS
 /** Every statement the dialect and setup can send, with payloads where values go. */
 function statements(): string[] {
   const marker = formatMarker({ wts: "abc", worktree: "C:\\x\\wt'$(a)", database: "app_wt", source: "app", created: "c" });
-  const req = { role: "wts_app", source: "app", fromUser: "app", fromEnv: "DEV" };
+  const req = { role: "wts_app", source: "app", fromUser: "app", fromEnv: "DEV", nameTemplate: "app_wt_{worktree}" };
   return [
     sql.version(), sql.exists("app_wt"), sql.state("app_wt"), sql.readMarker("app_wt"), sql.writeMarker("app_wt", marker), sql.drop("app_wt", marker, true), sql.drop("app_wt", marker, false),
     sql.paths(), sql.files("app"), sql.backup("app", "/var/opt/mssql/data/wts-snapshot-app_wt.bak"), sql.restore("app_wt", "/b/x.bak", [{ logical: "app's data", physical: "/d/app_wt.mdf" }]),
@@ -282,7 +282,7 @@ test("snapshot: a server directory that is not a plain Linux path is refused bef
 
 // ---- wts db setup (8b4, G8, 7n) ---------------------------------------------------------------------
 
-const REQ = { role: "wts_app", password: "Pa55-word-1", source: "app", fromUser: "app", fromEnv: "MS_DEV_DB_URL" };
+const REQ = { role: "wts_app", password: "Pa55-word-1", source: "app", fromUser: "app", fromEnv: "MS_DEV_DB_URL", nameTemplate: "app_wt_{worktree}" };
 
 /** A SQL Server password hash of `pw` (0x0200, salt, SHA-512 of UTF-16LE password + salt). */
 function hashOf(pw: string): string {

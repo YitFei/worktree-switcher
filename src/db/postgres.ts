@@ -6,6 +6,7 @@ import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
 import type { Conn, ConnInfo, Dialect, SetupRequest, SetupStep } from "./dialect.js";
 import { tools, type ToolCall } from "./run-tool.js";
+import { roleMarker } from "./guards.js";
 import { scramMatches, scramVerifier } from "./scram.js";
 
 /** Seconds for one psql statement (catalog reads, CREATE, COMMENT, DROP). */
@@ -290,10 +291,7 @@ export const setupSql = {
   grantConnect: (role: string, source: string) => `GRANT CONNECT ON DATABASE ${ident(source)} TO ${ident(role)};`,
 };
 
-/** The comment setup writes on a role it creates (decision 7n); only a role carrying exactly this is updated. */
-export function roleMarker(role: string): string {
-  return `wts-role:v1:${JSON.stringify({ role, by: "wts db setup" })}`;
-}
+export { roleMarker };
 
 interface PgRole {
   super: boolean;

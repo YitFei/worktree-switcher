@@ -11,7 +11,7 @@
 //   (QUOTED_IDENTIFIER, ANSI_NULLS, CONCAT_NULL_YIELDS_NULL, LANGUAGE, ...); system objects are
 //   written sys.x; no "..." is ever used;
 // - the password only in SQLCMDPASSWORD; the container's own SQLCMD*/ODBC* variables are cleared
-//   with `env -u` (docker.ts TOOL_ENV), the host's are dropped (dropEnv);
+//   with `env -u` (docker.ts CLIENT_ENV), the host's are dropped (dropEnv);
 // - the G1 probe checks who the session is (ORIGINAL_LOGIN, SUSER_SNAME) and allows only a fixed
 //   set of rights: anything else, sysadmin or db_owner included, is a reason to refuse;
 // - a restored copy belongs to the source's dbo, not to the restricted login that restored it (CI
