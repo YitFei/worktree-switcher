@@ -81,3 +81,61 @@ jobs:
         env:
           WTS_TEST_PG_LIVE: "1"
           WTS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+
+  # mysql (slice 13g): its own job, once per server version, so it does not share steps with the
+  # postgres or mssql jobs. The service's MYSQL_ROOT_PASSWORD is printed by GitHub's `docker create`
+  # line, so it is only a bootstrap: the first step replaces it with a random, masked password.
+  db-mysql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ["8.0", "8.4"]
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql }}
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-bootstrap # printed by GitHub; dead after the first step
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      DEV_DB_URL: mysql://app:ci-only-app@localhost:3306/app
+      WTS_DB_URL: mysql://wts_app:ci-only-wts-app@localhost:3306/app
+    steps:
+      - name: replace the bootstrap root password with a random masked one
+        run: |
+          set -euo pipefail
+          pw=$(openssl rand -hex 24)
+          echo "::add-mask::$pw"
+          cnf=$(mktemp) && chmod 600 "$cnf" && printf '[client]\npassword="ci-only-bootstrap"\n' >"$cnf"
+          printf "ALTER USER 'root'@'%%' IDENTIFIED BY '%s'; ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';" "$pw" "$pw" |
+            mysql --defaults-file="$cnf" --protocol=TCP -h 127.0.0.1 -u root
+          if mysql --defaults-file="$cnf" --protocol=TCP -h 127.0.0.1 -u root -e "SELECT 1" >/dev/null 2>&1; then
+            echo "the bootstrap password still works" >&2; exit 1
+          fi
+          rm -f "$cnf"
+          echo "ok: the bootstrap password is refused"
+          echo "WTS_CI_SUPERUSER=mysql://root:$pw@localhost:3306/mysql" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --force # "os": ["win32"] in package.json; see the db job
+      - run: npm run build
+      - name: wts against mysql (add, setup twice, copies in docker and host mode, G1, prune, wrong password)
+        run: bash test/ci/mysql.sh
+        env:
+          WTS_TEST_MY_CONTAINER: ${{ job.services.mysql.id }}
+      - name: live mysql tests (quoting payloads, isolation attacks, G1 probe, password delivery)
+        # A test that skips here fails the job (13f review m2).
+        shell: bash
+        run: |
+          node --test dist/test/db-live-mysql.test.js | tee "$RUNNER_TEMP/live.tap"
+          grep -qx "# skipped 0" "$RUNNER_TEMP/live.tap" || { echo "a live test was skipped; the db-mysql job runs them all" >&2; exit 1; }
+          grep -qx "# todo 0" "$RUNNER_TEMP/live.tap" || { echo "a live test is marked todo" >&2; exit 1; }
+        env:
+          WTS_TEST_MY_LIVE: "1"
+          WTS_TEST_MY_CONTAINER: ${{ job.services.mysql.id }}
