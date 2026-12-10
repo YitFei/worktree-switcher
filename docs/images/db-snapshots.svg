@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="t d" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title id="t">How wts database snapshots work</title>
+<desc id="d">A restricted role, created once by wts db setup, copies the source database into one copy per worktree. wts remove or wts prune --yes drops only that worktree's copy. The source is never dropped or changed.</desc>
+<style>
+:root{--bg:#ffffff;--box:#f6f8fa;--line:#57606a;--text:#1f2328;--mute:#57606a;--src:#dff3e4;--srcl:#1a7f37;--role:#ddeafe;--rolel:#0969da;--cp:#fff4d6;--cpl:#9a6700;--rm:#fde4e1;--rml:#cf222e}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--box:#161b22;--line:#8b949e;--text:#e6edf3;--mute:#9da7b3;--src:#12301c;--srcl:#3fb950;--role:#10294a;--rolel:#58a6ff;--cp:#3a2d0a;--cpl:#d29922;--rm:#43191c;--rml:#f85149}}
+.bg{fill:var(--bg)}text{fill:var(--text)}.m{fill:var(--mute)}.h{font-weight:700;font-size:16px}.s{font-size:13px}.k{font-size:12px}
+.ar{stroke:var(--line);stroke-width:2;fill:none;marker-end:url(#a)}.dash{stroke-dasharray:6 5}
+.src{fill:var(--src);stroke:var(--srcl);stroke-width:2}.role{fill:var(--role);stroke:var(--rolel);stroke-width:2}.cp{fill:var(--cp);stroke:var(--cpl);stroke-width:2}.rm{fill:var(--rm);stroke:var(--rml);stroke-width:2}.bx{fill:var(--box);stroke:var(--line);stroke-width:2}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8b949e"/></marker></defs>
+<rect class="bg" width="960" height="440"/>
+
+<!-- 1 source -->
+<rect class="src" x="20" y="40" width="250" height="110" rx="10"/>
+<text class="h" x="36" y="68">1 · Source dev database</text>
+<text class="s" x="36" y="92">the one you develop against, e.g. “app”</text>
+<text class="s" x="36" y="114">wts never drops or changes it</text>
+<text class="k m" x="36" y="136">only read, to make copies</text>
+
+<!-- 2 setup -->
+<rect class="bx" x="20" y="260" width="250" height="110" rx="10"/>
+<text class="h" x="36" y="288">2 · wts db setup</text>
+<text class="s" x="36" y="312">run once per machine</text>
+<text class="s" x="36" y="334">creates the restricted role</text>
+<text class="k m" x="36" y="356">needs a superuser once, not stored</text>
+
+<!-- 3 role -->
+<rect class="role" x="340" y="150" width="250" height="130" rx="10"/>
+<text class="h" x="356" y="178">3 · Restricted role</text>
+<text class="s" x="356" y="202">e.g. wts_app: makes and drops</text>
+<text class="s" x="356" y="222">copies, and reads the source</text>
+<text class="s" x="356" y="246" font-weight="700">cannot drop or alter the source</text>
+<text class="k m" x="356" y="266">enforced by the database server</text>
+
+<!-- 4 worktree A -->
+<rect class="cp" x="670" y="20" width="270" height="110" rx="10"/>
+<text class="h" x="686" y="46">4 · Worktree A</text>
+<text class="s" x="686" y="70">first wts switch / wts port makes</text>
+<text class="s" x="686" y="90" font-weight="700">its own copy: app_wt_a</text>
+<text class="k m" x="686" y="112">its services get that copy’s connection string</text>
+
+<!-- 5 worktree B -->
+<rect class="cp" x="670" y="150" width="270" height="110" rx="10"/>
+<text class="h" x="686" y="176">5 · Worktree B</text>
+<text class="s" x="686" y="200">first wts switch / wts port makes</text>
+<text class="s" x="686" y="220" font-weight="700">its own copy: app_wt_b</text>
+<text class="k m" x="686" y="242">changes in one copy never reach the other</text>
+
+<!-- 6 remove -->
+<rect class="rm" x="670" y="300" width="270" height="110" rx="10"/>
+<text class="h" x="686" y="326">6 · wts remove</text>
+<text class="s" x="686" y="350">or wts prune --yes</text>
+<text class="s" x="686" y="370" font-weight="700">drops only that worktree’s</text>
+<text class="s" x="686" y="390" font-weight="700">own recorded copy</text>
+
+<!-- arrows -->
+<path class="ar" d="M145 260 L145 215 L340 215"/>
+<text class="k m" x="156" y="240">creates</text>
+<path class="ar dash" d="M270 95 L305 95 L305 175 L340 175"/>
+<text class="k m" x="278" y="88">reads</text>
+<path class="ar" d="M590 190 L630 190 L630 75 L670 75"/>
+<path class="ar" d="M590 215 L670 215"/>
+<text class="k m" x="600" y="182">copies</text>
+<path class="ar dash" d="M805 300 L805 262"/>
+<text class="k m" x="815" y="286">drops</text>
+</svg>

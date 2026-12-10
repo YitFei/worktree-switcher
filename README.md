@@ -386,6 +386,8 @@ decides **when** your commands run and hands their output to the env; your own s
 
 ## Database snapshots
 
+<p><img src="https://raw.githubusercontent.com/YitFei/worktree-switcher/main/docs/images/db-snapshots.svg" alt="How database snapshots work: wts db setup creates a restricted role once per machine; the role copies the source dev database, which is never dropped or changed, into one copy per worktree (app_wt_a, app_wt_b) on its first wts switch or wts port; wts remove or wts prune --yes drops only that worktree's own recorded copy" width="900"></p>
+
 Give every worktree its own copy of your dev database. The first time a worktree starts, wts copies
 the source database (the one you develop against) into a new database named for the worktree, and
 hands its connection string to your services. When you remove the worktree, wts drops the copy.
