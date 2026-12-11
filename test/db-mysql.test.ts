@@ -196,6 +196,13 @@ test("G1 probe: roles, another session user, a malformed answer and an unseen so
   assert.match(probeVerdict([...rows.slice(0, 3), ["schema", "zz"], ...rows.slice(3)], "wts_app", "app") ?? "", /cannot read/);
   assert.match(probeVerdict([rows[0], ["source", "1"], ["global", hex("'wts_app'@'%'"), hex("USAGE"), "MAYBE"], ["end"]], "wts_app", "app") ?? "", /cannot read/);
   assert.throws(() => probeVerdict([rows[0], ["source", "0"], ["end"]], "wts_app", "app"), /not found/);
+  // Review M12, at drop: a source the user cannot see does not stop the verdict; every grant is still read.
+  const unseen = (grants: [string, string, string, boolean?][]) => probeRows("wts_app", grants).map((r) => (r[0] === "source" ? ["source", "0"] : r));
+  assert.throws(() => probeVerdict(unseen(WTS_APP), "wts_app", "app", { missingSource: "error" }), /not found/);
+  assert.equal(probeVerdict(unseen(WTS_APP), "wts_app", "app", { missingSource: "pass" }), null);
+  assert.match(probeVerdict(unseen([...WTS_APP, ["global", "*", "DROP"]]), "wts_app", "app", { missingSource: "pass" }) ?? "", /global privileges \(DROP\)/);
+  assert.match(probeVerdict(unseen([...WTS_APP, ["schema", "a%", "DROP"]]), "wts_app", "app", { missingSource: "pass" }) ?? "", /DROP on app \(schema a%\)/);
+  assert.match(probeVerdict(unseen(WTS_APP).map((r) => (r[0] === "who" ? ["who", hex("root@%"), r[2], r[3]] : r)), "wts_app", "app", { missingSource: "pass" }) ?? "", /session runs as root@%/);
   // A superuser's answer lists everyone's grants: only its own count, and root's are global.
   const root = [["who", hex("root@%"), hex("root@localhost"), hex("8.0.40")], ["source", "1"], ["global", hex("'root'@'%'"), hex("DROP"), "YES"], ...probeRows("wts_app", WTS_APP).slice(2)];
   assert.match(probeVerdict(root, "root", "app") ?? "", /root has global privileges \(DROP WITH GRANT OPTION\)/);
@@ -411,6 +418,12 @@ test("setup 7n: an existing user without the marker, with another account, or wi
     assert.throws(() => mySetupPlan(state({ accounts: [["%", attr]] }), REQ), /already exists and was not created by wts db setup/);
   }
   assert.throws(() => mySetupPlan(state({ accounts: [["localhost", marked()], ["%", marked()]] }), REQ), /wts_app@localhost exists and setup does not manage it/);
+  // Review M17: the advice for the default user names a new one in the admin variable, never "remove it" (that leads back here).
+  const advice = "To go on, set DEV_ADMIN to a connection string for a user that does not exist yet (same server, its user and a password; setup creates it) and run setup again";
+  for (const accounts of [[["%", ""]], [["localhost", marked()], ["%", marked()]]] as [string, string][][]) {
+    assert.throws(() => mySetupPlan(state({ accounts }), { ...REQ, adminEnv: "DEV_ADMIN", defaultRole: "wts_app" }), (e: Error) => e.message.includes(advice) && !/remove/.test(e.message));
+  }
+  assert.throws(() => mySetupPlan(state({ accounts: [["%", ""]] }), { ...REQ, adminEnv: "DEV_ADMIN", defaultRole: "wts_other" }), /, or remove DEV_ADMIN so setup creates wts_other;/);
 });
 
 test("setup G8.4: a marked user with more rights on the source, a global right or a role is refused, never revoked", () => {

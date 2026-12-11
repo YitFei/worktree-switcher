@@ -178,6 +178,24 @@ test("G1 probe (13d review B7): a session that is not the admin login, or an ans
   assert.match(probe(SERVER_ROW({ owner: "" })) ?? "", /not found on the server/);
 });
 
+test("G1 probe, review M12: at drop a source that is not found is no reason by itself; the server rights, chaining and the session are still checked", () => {
+  const atDrop = (s: string, d = NO_ACCESS) => probeVerdict(`${s}
+${d}
+`, "wts_app", "app", { missingSource: "pass" });
+  assert.match(probeVerdict(`${SERVER_ROW({ owner: "" })}
+${NO_ACCESS}
+`, "wts_app", "app", { missingSource: "error" }) ?? "", /not found on the server/);
+  assert.equal(atDrop(SERVER_ROW({ owner: "" })), null);
+  assert.match(atDrop(SERVER_ROW({ owner: "", tokens: "SQL LOGIN:wts_app,SERVER ROLE:sysadmin" })) ?? "", /member of server role sysadmin/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", perms: "CONNECT SQL,ALTER ANY DATABASE" })) ?? "", /server right ALTER ANY DATABASE/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", grants: "1" })) ?? "", /rights on other logins/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", chaining: "1" })) ?? "", /ownership chaining is on/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", session: "sa" })) ?? "", /logged in as sa/);
+  // Can open the source but not see it in sys.databases: its rights there are still checked.
+  assert.match(atDrop(SERVER_ROW({ owner: "" }), DB_ROW({ tokens: "SQL USER:wts_app,ROLE:public,ROLE:db_owner" })) ?? "", /member of db_owner in app/);
+  assert.match(atDrop(SERVER_ROW({ owner: "" }).replace("|0|.", "|x|.")) ?? "", /answer wts cannot read/);
+});
+
 test("the probe opens the source only when the login can (HAS_DBACCESS), so a login without a user there gets a row, not an error", () => {
   const p = sql.probe("app");
   assert.match(p, /\nIF HAS_DBACCESS\(N'app'\) = 1 EXEC \(N'USE \[app\]; SELECT N''wts\|'' \+ \(N''1''\)/);
@@ -409,6 +427,9 @@ test("decision 7n: an existing login without the wts login marker is refused by 
   for (const marker of ["", "wts-role:v1:{\"role\":\"other\",\"by\":\"wts db setup\"}", `${roleMarker("wts_app")} `]) {
     assert.throws(() => plan(roleRows({ marker })), (e: Error & { exitCode?: number }) => /login wts_app already exists and was not created by wts db setup/.test(e.message) && e.exitCode === 2, marker);
   }
+  // Review M17: wts_app is the default login for source app, so removing the variable is not offered.
+  assert.throws(() => plan(roleRows({ marker: "" })), (e: Error) => e.message.includes("To go on, set the admin variable to a connection string for a login that does not exist yet") && !/remove/.test(e.message));
+  assert.throws(() => plan(roleRows({ roles: "sysadmin" })), (e: Error) => e.message.endsWith("Use another login: set the admin variable to a connection string for a login that does not exist yet (same server, its user and a password; setup creates it) and run setup again"));
 });
 
 test("G8 rule 4 (7p): a marked login that could copy, back up or drop by itself, or serves another source, is refused, never changed", () => {

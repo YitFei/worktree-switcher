@@ -202,9 +202,15 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
     // G1 at drop (13b review M7): the role that drops must still be one that cannot drop the
     // source. Not a refusal of this copy (its marker is not in question): the drop waits, and
     // `wts prune --yes` retries it once the admin role is fixed.
+    // Review M12: a recorded source that no longer exists cannot be dropped, so it does not block
+    // the drop; the dialect still checks the role. PR #18 review B1: the source wts.json names now
+    // (renamed or replaced) is probed too and must exist, so a gone recorded name never skips the
+    // probe of a live source. Without a readable `from`, the recorded source must exist (as before M12).
     if (cfg?.guard === "server") {
-      const why = await d.canDropSource(conn, db.source);
-      if (why !== null) return { failed: `role ${admin.user} can drop the source database ${db.source} (${why}); wts drops only as a role that cannot. Run \`wts db setup\`, or set "guard": "wts"`, what: db.database }; // guard:G1.drop
+      for (const { source, missingSource } of g1Sources(db.source, currentSource)) {
+        const why = await d.canDropSource(conn, source, { missingSource });
+        if (why !== null) return { failed: `role ${admin.user} can drop the source database ${source} (${why}); wts drops only as a role that cannot. Run \`wts db setup\`, or set "guard": "wts"`, what: db.database }; // guard:G1.drop
+      }
     }
     const marker = await d.readMarker(conn, db.database);
     const bad = markerRefusal(marker, { wts: ctx.store.id(), worktree, database: db.database, source: db.source });
@@ -217,6 +223,20 @@ async function guardedDrop(ctx: CtxWithConfig, worktree: string, name: string, r
     if (e instanceof DockerMismatch) return refuse(e.message);
     return { failed: redact((e as Error).message, secrets), what: db.database };
   }
+}
+
+/**
+ * The sources G1 probes at drop, current first: the one wts.json's `from` names now must exist
+ * (missingSource "error"); the recorded one may be gone ("pass") only when the current one is
+ * known, since a recorded name that vanished may have been renamed into a live source.
+ */
+export function g1Sources(recorded: string, current: string | undefined): { source: string; missingSource: "error" | "pass" }[] {
+  if (current === undefined) return [{ source: recorded, missingSource: "error" }];
+  if (current === recorded) return [{ source: recorded, missingSource: "pass" }];
+  return [
+    { source: current, missingSource: "error" },
+    { source: recorded, missingSource: "pass" },
+  ];
 }
 
 /**

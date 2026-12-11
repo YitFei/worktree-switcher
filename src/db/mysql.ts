@@ -25,8 +25,8 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
-import type { Conn, ConnInfo, Dialect, SetupRequest, SetupState, SetupStep } from "./dialect.js";
-import { roleMarker } from "./guards.js";
+import type { Conn, ConnInfo, Dialect, ProbeOptions, SetupRequest, SetupState, SetupStep } from "./dialect.js";
+import { otherRoleAdvice, roleMarker } from "./guards.js";
 import { tools, type ToolCall } from "./run-tool.js";
 
 /** Seconds for one mysql call (catalog reads, CREATE, DROP). */
@@ -315,7 +315,7 @@ function few(items: string[]): string {
 }
 
 /** The G1 verdict for the probe's session (6a): null only for a full answer, as `user` itself, with only the read set on the source. */
-export function probeVerdict(rows: string[][], user: string, source: string): string | null {
+export function probeVerdict(rows: string[][], user: string, source: string, opts: ProbeOptions = {}): string | null {
   let a: ProbeAnswer;
   try {
     a = parseProbe(rows);
@@ -323,7 +323,9 @@ export function probeVerdict(rows: string[][], user: string, source: string): st
     return (e as Error).message;
   }
   if (userOf(a.currentUser) !== user || userOf(a.sessionUser) !== user) return `the session runs as ${a.currentUser} (logged in as ${a.sessionUser}), not as ${user}`;
-  if (!a.sourceVisible) throw new Error(`source database ${source} not found on the server (or ${user} cannot see it)`);
+  // Review M12, at drop: a source the user cannot see is gone or out of its reach; either way the
+  // verdict below still reads every grant it has (global, roles, patterns that would cover the source).
+  if (!a.sourceVisible && opts.missingSource !== "pass") throw new Error(`source database ${source} not found on the server (or ${user} cannot see it)`);
   return grantsVerdict(a.grants, a.roles, granteeOf(a.currentUser), user, source);
 }
 
@@ -465,8 +467,8 @@ export const mysql: Dialect = {
     }
   },
 
-  async canDropSource(conn, source) {
-    return probeVerdict(await query(conn, sql.probe(source)), conn.info.user, source);
+  async canDropSource(conn, source, opts) {
+    return probeVerdict(await query(conn, sql.probe(source)), conn.info.user, source, opts);
   },
 
   async exists(conn, database) {
@@ -637,11 +639,11 @@ export function mySetupPlan(s: MySetupState, req: SetupRequest): SetupStep[] {
   }
   // Decision 7n: only the '%' account setup created (its COMMENT is exactly the marker) is changed.
   const other = s.accounts.find((a) => a.host !== "%");
-  if (other) throw new WtsError(`wts db setup: user ${role}@${other.host} exists and setup does not manage it; name a user that does not exist yet in the admin variable`, 2); // guard:G8.7n
-  if (s.accounts[0].comment !== roleMarker(role)) throw new WtsError(`wts db setup: user ${role} already exists and was not created by wts db setup (it has no wts user marker), so setup does not change it. Name a user that does not exist yet in the admin variable; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
+  if (other) throw new WtsError(`wts db setup: user ${role}@${other.host} exists and setup does not manage it. To go on, ${otherRoleAdvice(req, "user")}`, 2); // guard:G8.7n
+  if (s.accounts[0].comment !== roleMarker(role)) throw new WtsError(`wts db setup: user ${role} already exists and was not created by wts db setup (it has no wts user marker), so setup does not change it. To go on, ${otherRoleAdvice(req, "user")}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
   // G8 rule 4: a marked user that could drop or change the source is reported, never revoked.
   const why = grantsVerdict(s.grants, s.roles, grantee, role, source);
-  if (why) throw new WtsError(`wts db setup: ${why}; setup never adopts such a user and never revokes anything. Use another user: name one that does not exist yet in the admin variable`, 2); // guard:G8.4
+  if (why) throw new WtsError(`wts db setup: ${why}; setup never adopts such a user and never revokes anything. Use another user: ${otherRoleAdvice(req, "user")}`, 2); // guard:G8.4
   steps.push(s.loginOk ? { status: "unchanged", text: `unchanged user ${role} (password, not locked)` } : { status: "aligned", text: `aligned the password of ${role} (and unlocked it)`, sql: setupSql.alignPassword(role, req.password) });
   grants(false);
   return steps;

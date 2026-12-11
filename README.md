@@ -441,24 +441,38 @@ replaced; it is computed when used and never stored. More flags: `--resource KEY
 `--name`, `--admin`, `--docker-port`, `--allow-host`, `--guard`, `--timeout`, `--overwrite`
 (replaces only that resource and env entry); `wts --help` lists them.
 
-**2. Once per machine: `wts db setup`.** It reads wts.json and, with a superuser connection that
-it keeps in memory for this run only (from `--superuser-env NAME`, or a hidden prompt), creates the
+**2. Once per machine: `wts db setup`, in your own terminal.** It reads wts.json, asks for a
+superuser with a hidden prompt (the user name is shown, the password is not echoed; Ctrl+C stops
+before anything runs), keeps that connection in memory for this run only, and creates the
 restricted role (named `wts_<source>`, for example `wts_app`, unless the admin variable already
 names a new user), gives it its rights, saves its connection string to the admin variable, and
 checks, as that role, that it cannot drop or alter the source. Running it again changes nothing and
 prints `unchanged`.
 
 ```
-wts db setup                 # every database in wts.json (--resource KEY: one)
+wts db setup                 # every database in wts.json (--resource KEY: one); asks for the superuser
 wts db setup --print-sql     # show every statement (passwords as placeholders), change nothing
-wts db setup --superuser-env WTS_SUPERUSER --no-save-env
 ```
 
-The superuser string must point at the same server as `from`. On Windows the admin variable is saved
-to your user environment (the value is never shown); on other systems saving is refused: set the
+Run it yourself, never through a coding agent: the superuser password is typed into the prompt and
+is never stored, so no agent or saved variable ever holds it.
+
+`--superuser-env NAME` is for CI and scripted setups only: setup then reads the superuser's
+connection string from `NAME` in its own process environment (never the saved user environment).
+Set `NAME` only in the shell that runs setup and remove it right after; never save it as a user
+variable:
+
+```
+export WTS_SUPERUSER="$SUPERUSER_URL_FROM_YOUR_CI_SECRETS"   # this shell only
+wts db setup --superuser-env WTS_SUPERUSER --no-save-env
+unset WTS_SUPERUSER
+```
+
+The superuser (prompted or from `--superuser-env`) must be on the same server as `from`. On Windows
+the admin variable is saved to your user environment (the value is never shown); on other systems saving is refused: set the
 variable yourself and pass `--no-save-env`. Setup changes only a role it created: an existing user
-or login without wts's marker is refused by name before anything runs, so give the admin variable a
-new name or remove it. Setup never drops or revokes anything.
+or login without wts's marker is refused by name before anything runs; the message says how to go
+on (name a new role in the admin variable, which setup then creates). Setup never drops or revokes anything.
 
 ### How a worktree gets and loses its copy
 
@@ -497,9 +511,8 @@ throwaway server and a throwaway source `app`, never a database you care about.
    SQL Server: `CREATE LOGIN app WITH PASSWORD = '<app-pw>'; CREATE DATABASE app; ALTER AUTHORIZATION ON DATABASE::app TO app;`.
 3. **Point `DEV_DB_URL` at it** (`mysql://app:<app-pw>@localhost:3306/app`,
    `postgresql://app:<app-pw>@localhost:5432/app`, or
-   `Server=localhost,1433;Database=app;User Id=app;Password=<app-pw>;TrustServerCertificate=True`),
-   and the superuser's string, for this shell only, in `WTS_SUPERUSER` (same format, user `postgres`,
-   `root` or `sa`). Passwords made of letters and digits are safe everywhere; a MySQL password must be printable
+   `Server=localhost,1433;Database=app;User Id=app;Password=<app-pw>;TrustServerCertificate=True`).
+   The superuser is not put in any variable: step 6 asks for it. Passwords made of letters and digits are safe everywhere; a MySQL password must be printable
    ASCII without `'`, `"` and `\`.
 4. **Propose.** `wts db add postgres --mode run --from env:DEV_DB_URL --service api --env DATABASE_URL`
    (or `mysql`, `mssql`; use the service name that the detection prints, `api` here). You will see the detected services, a `found container ... docker mode`
@@ -507,7 +520,9 @@ throwaway server and a throwaway source `app`, never a database you care about.
    you will see `wrote ...wts.json` and `next, once per machine: wts db setup`.
 5. **Read the plan.** `wts db setup --print-sql` prints the statements for your engine and creates
    nothing.
-6. **Set up.** On Windows: `wts db setup --superuser-env WTS_SUPERUSER`; setup saves `WTS_DB_URL` for
+6. **Set up, in your own terminal (not through an agent).** On Windows: `wts db setup`; at
+   `superuser for this run only, not stored. user [postgres]:` (`[root]` for MySQL, `[sa]` for SQL
+   Server) press Enter for that user or type another, then type the superuser's password at `password:` (nothing is echoed). Setup saves `WTS_DB_URL` for
    you. Elsewhere first set `WTS_DB_URL` yourself (the `from` format, user `wts_app`, a password you
    pick) and add `--no-save-env`. You will see the role created and granted and
    `check as wts_app: cannot drop or alter app: ok`. Run it again: every change line says `unchanged`.

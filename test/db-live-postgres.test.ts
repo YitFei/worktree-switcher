@@ -160,6 +160,17 @@ test("G1 probe: a member of the owner's role can drop the database, so the probe
   await assert.rejects(q(conn("WTS_DB_URL"), "postgres", "DROP DATABASE app;"), /must be owner of database app/);
 });
 
+test("G1 probe, review M12: a source that does not exist is an error at create and no reason at drop; a superuser is still refused there", { skip }, async () => {
+  const gone = "wts_live_m12_gone";
+  assert.equal(await su("postgres", `SELECT pg_catalog.count(*) FROM pg_catalog.pg_database WHERE datname = '${gone}';`), "0");
+  await assert.rejects(postgres.canDropSource(conn("WTS_DB_URL"), gone), /source database wts_live_m12_gone not found/);
+  assert.equal(await postgres.canDropSource(conn("WTS_DB_URL"), gone, { missingSource: "pass" }), null);
+  assert.match((await postgres.canDropSource(conn("WTS_CI_SUPERUSER"), gone, { missingSource: "pass" })) ?? "", /is a superuser/);
+  // A present source: the same verdicts as without the option.
+  assert.equal(await postgres.canDropSource(conn("WTS_DB_URL"), "app", { missingSource: "pass" }), null);
+  assert.match((await postgres.canDropSource(conn("DEV_DB_URL"), "app", { missingSource: "pass" })) ?? "", /app owns app/);
+});
+
 for (const mode of ["host", "docker"] as const) {
   test(`password delivery (${mode} mode): the server checks it; right one works, a wrong or missing one is refused and not printed`, { skip }, async () => {
     const docker = mode === "docker";

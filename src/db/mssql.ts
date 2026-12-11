@@ -22,8 +22,8 @@
 import crypto from "node:crypto";
 import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
-import type { Conn, ConnInfo, Dialect, SetupRequest, SetupStep } from "./dialect.js";
-import { roleMarker } from "./guards.js";
+import type { Conn, ConnInfo, Dialect, ProbeOptions, SetupRequest, SetupStep } from "./dialect.js";
+import { otherRoleAdvice, roleMarker } from "./guards.js";
 import { tools, type ToolCall } from "./run-tool.js";
 
 /** Seconds for one statement batch (catalog reads, marker, drop). The clone gets the resource's timeout. */
@@ -161,7 +161,7 @@ export function chainingReason(source: string): string {
   return `cross-database ownership chaining is on (the server option 'cross db ownership chaining', or DB_CHAINING on ${source}), so a procedure in a copy could change ${source} (README 7p, review B3); turn it off`;
 }
 
-export function probeVerdict(out: string, user: string, source: string): string | null {
+export function probeVerdict(out: string, user: string, source: string, opts: ProbeOptions = {}): string | null {
   const r = rows(out);
   const unreadable = `the G1 probe gave an answer wts cannot read (${out.trim().slice(0, 80)})`;
   if (r.length !== 2 || r[0].length !== 7 || r[1].length !== 5 || !/^\d+$/.test(r[0][4]) || !/^[01]$/.test(r[0][6]) || !/^[01]$/.test(r[1][0]) || !/^\d+$/.test(r[1][4])) return unreadable;
@@ -169,7 +169,10 @@ export function probeVerdict(out: string, user: string, source: string): string 
   const [access, dbUser, dbTokens, dbPerms, userGrants] = r[1];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   if (!same(session, user) || !same(login, user)) return `the session runs as ${login} (logged in as ${session}), not as ${user}`;
-  if (owner === "") return `source database ${source} not found on the server (or the probe could not read it)`;
+  // Review M12, at drop: a source the login cannot find has no owner to compare (an owner always
+  // sees its database). Chaining, the server rights and, when the login can open the source, its
+  // rights there are still checked below.
+  if (owner === "" && opts.missingSource !== "pass") return `source database ${source} not found on the server (or the probe could not read it)`;
   if (same(owner, user)) return `${user} owns ${source}`;
   if (chaining === "1") return chainingReason(source); // guard:G1.B3
   const items = (s: string) => (s === "" ? [] : s.split(","));
@@ -266,8 +269,8 @@ export const mssql: Dialect = {
     if (!/^\d+$/.test(major) || Number(major) < MIN_MAJOR) throw new WtsError(`mssql: SQL Server ${major} is older than 2019 (15), which wts needs for the server's default backup path`);
   },
 
-  async canDropSource(conn, source) {
-    return probeVerdict(await query(conn, "master", sql.probe(source)), conn.info.user, source);
+  async canDropSource(conn, source, opts) {
+    return probeVerdict(await query(conn, "master", sql.probe(source)), conn.info.user, source, opts);
   },
 
   async exists(conn, database) {
@@ -647,7 +650,7 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   const { role, source } = req;
   const steps: SetupStep[] = [];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const refuse = (why: string) => new WtsError(`wts db setup: login ${role} ${why}; setup never adopts such a login and never revokes anything. Use another login: remove the admin variable (setup then makes wts_${source}) or name another user in it`, 2);
+  const refuse = (why: string) => new WtsError(`wts db setup: login ${role} ${why}; setup never adopts such a login and never revokes anything. Use another login: ${otherRoleAdvice(req, "login")}`, 2);
   if (s.chaining) throw new WtsError(`wts db setup: ${chainingReason(source)}`, 2); // guard:G8.B3
   const procs = procSteps(s.procs, role);
   const record: SetupStep = { status: "aligned", text: `recorded source ${source} for ${role} on master.dbo.${CLONE}`, sql: setupSql.recordSource(role, source) };
@@ -659,7 +662,7 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   // Decision 7n: only a login setup created is ever changed. The admin variable comes from an
   // environment an agent may write, so it could name any existing login; without the marker it is
   // refused before any statement runs, whatever its rights.
-  if (l.marker !== roleMarker(role)) throw new WtsError(`wts db setup: login ${role} already exists and was not created by wts db setup (it has no wts login marker), so setup does not change it. Name a login that does not exist yet in the admin variable, or remove the variable so setup creates wts_${source}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
+  if (l.marker !== roleMarker(role)) throw new WtsError(`wts db setup: login ${role} already exists and was not created by wts db setup (it has no wts login marker), so setup does not change it. To go on, ${otherRoleAdvice(req, "login")}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
   // G8 rule 4: a marked login that could drop, copy or write files itself is reported, never changed or revoked (7p).
   if (l.serverRoles.length > 0) throw refuse(`is a member of server role ${l.serverRoles.join(", ")}`); // guard:G8.4
   if (same(s.owner, role)) throw refuse(`owns ${source}`); // guard:G8.4

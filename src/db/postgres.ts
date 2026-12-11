@@ -4,9 +4,9 @@
 // shell); the password only through PGPASSWORD in the tool's environment.
 import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
-import type { Conn, ConnInfo, Dialect, SetupRequest, SetupStep } from "./dialect.js";
+import type { Conn, ConnInfo, Dialect, ProbeOptions, SetupRequest, SetupStep } from "./dialect.js";
 import { tools, type ToolCall } from "./run-tool.js";
-import { roleMarker } from "./guards.js";
+import { otherRoleAdvice, roleMarker } from "./guards.js";
 import { scramMatches, scramVerifier } from "./scram.js";
 
 /** Seconds for one psql statement (catalog reads, CREATE, COMMENT, DROP). */
@@ -53,8 +53,8 @@ export const sql = {
    * CREATEROLE role can make itself a member of any non-superuser role.
    */
   probe: (source: string) =>
-    "SELECT session_user || '|' || current_user || '|' || r.rolsuper::pg_catalog.text || '|' || pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')::pg_catalog.text || '|' || r.rolcreaterole::pg_catalog.text || '|' || pg_catalog.pg_get_userbyid(d.datdba) || '|' || pg_catalog.current_setting('server_version_num') " +
-    `FROM pg_catalog.pg_database d, pg_catalog.pg_roles r WHERE d.datname = ${literal(source)} AND r.rolname = current_user;`,
+    "SELECT session_user || '|' || current_user || '|' || r.rolsuper::pg_catalog.text || '|' || coalesce(pg_catalog.pg_has_role(current_user, d.datdba, 'MEMBER')::pg_catalog.text, 'gone') || '|' || r.rolcreaterole::pg_catalog.text || '|' || coalesce(pg_catalog.pg_get_userbyid(d.datdba), '') || '|' || pg_catalog.current_setting('server_version_num') " +
+    `FROM pg_catalog.pg_roles r LEFT JOIN pg_catalog.pg_database d ON d.datname = ${literal(source)} WHERE r.rolname = current_user;`,
   serverVersion: () => "SELECT pg_catalog.current_setting('server_version_num');",
 };
 
@@ -63,15 +63,23 @@ export const sql = {
  * only for an answer that says so in full: a row of another shape, a value that is not true/false,
  * or a session that runs as another role than `user` is a reason too, never a pass (review B7).
  */
-export function probeVerdict(row: string, user: string, source: string): string | null {
+export function probeVerdict(row: string, user: string, source: string, opts: ProbeOptions = {}): string | null {
   const text = row.trim();
-  if (text === "") throw new Error(`source database ${source} not found on the server (or the probe could not read it)`);
+  const notFound = `source database ${source} not found on the server (or the probe could not read it)`;
+  if (text === "") throw new Error(notFound);
   const parts = text.split("|");
   const [session, current, sup, member, createrole, owner, version] = parts;
   const bool = (v: string | undefined) => v === "true" || v === "false";
-  if (parts.length !== 7 || !bool(sup) || !bool(member) || !bool(createrole) || !/^\d+$/.test(version ?? "")) return `the G1 probe gave an answer wts cannot read (${text.slice(0, 80)})`;
+  // pg_database is readable by every role, so "gone" (no row joined) means the source does not exist.
+  const gone = member === "gone" && owner === "";
+  if (parts.length !== 7 || !bool(sup) || !(bool(member) || gone) || !bool(createrole) || !/^\d+$/.test(version ?? "")) return `the G1 probe gave an answer wts cannot read (${text.slice(0, 80)})`;
   if (session !== user || current !== user) return `the session runs as ${current} (logged in as ${session}), not as ${user}: a database or role setting changed the role`;
   if (sup === "true") return `${user} is a superuser`;
+  if (gone) {
+    if (opts.missingSource !== "pass") throw new Error(notFound);
+    // Review M12: nothing to drop; the role checks that need no source still run.
+    return createrole === "true" && Number(version) < 160000 ? `${user} has CREATEROLE, and before postgres 16 that lets it join any role that is not a superuser` : null;
+  }
   if (member === "true") return owner === user ? `${user} owns ${source}` : `${user} is a member of ${owner}, which owns ${source}`;
   if (createrole === "true" && Number(version) < 160000) return `${user} has CREATEROLE, and before postgres 16 that lets it join ${owner}, which owns ${source}`;
   return null;
@@ -167,8 +175,8 @@ export const postgres: Dialect = {
     if (majors.pg_dump < server) throw new WtsError(`pg_dump ${majors.pg_dump} cannot dump from server ${server}: install ${server}+ client tools or set docker`);
   },
 
-  async canDropSource(conn, source) {
-    return probeVerdict(await query(conn, sql.probe(source)), conn.info.user, source);
+  async canDropSource(conn, source, opts) {
+    return probeVerdict(await query(conn, sql.probe(source)), conn.info.user, source, opts);
   },
 
   async exists(conn, database) {
@@ -364,8 +372,8 @@ export function pgSetupPlan(s: PgSetupState, req: SetupRequest, verifier: (pw: s
   // Decision 7n (13e review B9): only a role setup created is ever changed. The admin variable comes
   // from an environment an agent may write, so it could name any existing role; without the marker
   // that role is refused before any statement runs, whatever its rights.
-  if (r.comment !== roleMarker(role)) throw new WtsError(`wts db setup: role ${role} already exists and was not created by wts db setup (it has no wts role marker), so setup does not change it. Name a role that does not exist yet in the admin variable, or remove the variable so setup creates wts_${source}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
-  const refuse = (why: string) => new WtsError(`wts db setup: role ${role} ${why}; setup never adopts such a role and never revokes anything. Use another role: remove the admin variable (setup then makes wts_${source}) or name another user in it`, 2);
+  if (r.comment !== roleMarker(role)) throw new WtsError(`wts db setup: role ${role} already exists and was not created by wts db setup (it has no wts role marker), so setup does not change it. To go on, ${otherRoleAdvice(req, "role")}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
+  const refuse = (why: string) => new WtsError(`wts db setup: role ${role} ${why}; setup never adopts such a role and never revokes anything. Use another role: ${otherRoleAdvice(req, "role")}`, 2);
   if (r.super) throw refuse("is a superuser"); // guard:G8.4
   if (r.ownerMember) throw refuse(`owns ${source} or is a member of ${s.owner}, which owns it`); // guard:G8.4
   if (r.createrole && s.version < 160000) throw refuse(`has CREATEROLE, and before postgres 16 that lets it join ${s.owner}, which owns ${source}`); // guard:G8.4

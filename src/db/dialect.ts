@@ -28,6 +28,11 @@ export interface Conn {
   dockerTarget?: DockerTarget;
 }
 
+/** How the G1 probe treats a source it cannot find: "error" (create, setup; the default) or "pass" (drop). */
+export interface ProbeOptions {
+  missingSource?: "error" | "pass";
+}
+
 export interface Dialect {
   type: DbType;
   /** Longest database name the server accepts. */
@@ -48,8 +53,13 @@ export interface Dialect {
   withDatabase(url: string, database: string): string;
   /** The tools exist and are new enough; throws naming what is missing. */
   checkTools(conn: Conn): Promise<void>;
-  /** G1 probe: null when the connection's role cannot drop or alter `source`, else why it can. */
-  canDropSource(conn: Conn, source: string): Promise<string | null>;
+  /**
+   * G1 probe: null when the connection's role cannot drop or alter `source`, else why it can. A
+   * source the probe cannot find is an error, unless `opts.missingSource` is "pass" (at drop, review
+   * M12: a database that does not exist cannot be dropped): then every check that does not need the
+   * source still runs, and so does every check of the source the role can still see.
+   */
+  canDropSource(conn: Conn, source: string, opts?: ProbeOptions): Promise<string | null>;
   exists(conn: Conn, database: string): Promise<boolean>;
   createDatabase(conn: Conn, database: string): Promise<void>;
   writeMarker(conn: Conn, database: string, marker: string): Promise<void>;
@@ -78,6 +88,10 @@ export interface SetupRequest {
   fromEnv: string;
   /** The resource's `name` template (mysql grants the copies by its fixed prefix). */
   nameTemplate: string;
+  /** The admin variable's name, for the advice after a refused role (review M17). */
+  adminEnv?: string;
+  /** The role setup makes when the admin variable is not set (`wts_<source>`). */
+  defaultRole?: string;
 }
 
 /** What setup read as the superuser; only the dialect that made it reads its fields. */
