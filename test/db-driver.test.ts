@@ -17,6 +17,7 @@ import { DIALECTS, dockerSources, type Conn, type Dialect } from "../src/db/dial
 import { envSources, resolveEnvRef } from "../src/db/env-ref.js";
 import { formatMarker } from "../src/db/guards.js";
 import { redact } from "../src/db/redact.js";
+import { g1Sources } from "../src/db/driver.js";
 
 const PW_FROM = "from-Pa55word";
 const PW_ADMIN = "admin-Pa55word";
@@ -29,6 +30,8 @@ class FakeServer {
   dbs = new Map<string, { marker: string | null }>([["app", { marker: null }], ["postgres", { marker: null }]]);
   calls: string[] = [];
   canDrop: string | null = null;
+  /** Per-source answers of the G1 probe (else `canDrop`). */
+  canDropBy = new Map<string, string>();
   /** The `missingSource` of each G1 probe that got an answer. */
   probeModes: string[] = [];
   fail: Partial<Record<"checkTools" | "exists" | "createDatabase" | "writeMarker" | "snapshot" | "dropDatabase", string>> = {};
@@ -62,7 +65,7 @@ function fakeDialect(s: FakeServer): Dialect {
       // As the real dialects: a source that is not there is an error unless the caller says "pass" (review M12).
       if (!s.dbs.has(source) && opts?.missingSource !== "pass") throw new Error(`source database ${source} not found on the server (or the probe could not read it)`);
       s.probeModes.push(opts?.missingSource ?? "error");
-      return s.canDrop;
+      return s.canDropBy.get(source) ?? s.canDrop;
     },
     async exists(conn, db) {
       call("exists", conn, db);
@@ -452,6 +455,61 @@ test("G1 at drop, review M12: the copy of a source that no longer exists is drop
   const dm = await dropOf(m.ctx(m.a), m.a);
   assert.equal(server.dbs.has("app_feat_login"), true);
   assert.equal(dm.rec?.phase, "refused");
+});
+
+for (const type of ["postgres", "mysql", "mssql"] as const) {
+  test(`G1 at drop, PR #18 review B1 (${type}): the source wts.json names now is probed too, so a renamed or replaced source never passes on the gone recorded name`, async () => {
+    const real = DIALECTS[type];
+    DIALECTS[type] = { ...fakeDialect(server), type };
+    try {
+      const fresh = () => {
+        const t = setup({ ...DB, type });
+        forge(t.store, t.a, { type });
+        copy(t.store, t.a, "app_feat_login");
+        return t;
+      };
+      // The reviewer's case: app renamed (or replaced) to app2, wts.json's from now names app2, the admin role owns app2.
+      server.dbs.delete("app");
+      server.dbs.set("app2", { marker: null });
+      process.env.WTS_T_FROM = url("app", PW_FROM, "localhost", 5432, "app2");
+      server.canDropBy.set("app2", "wts_app owns app2");
+      const t = fresh();
+      const d = await dropOf(t.ctx(t.a), t.a);
+      assert.equal(server.dbs.has("app_feat_login"), true, "not dropped");
+      assert.match(d.rec?.dropError ?? "", /^role wts_app can drop the source database app2 \(wts_app owns app2\)/);
+      assert.deepEqual(server.calls, ["exists app_feat_login", "canDropSource app2"]);
+
+      // The same with a role that cannot: both are probed (the current one must exist, the recorded one may be gone), then the marker, then the drop.
+      server.canDropBy.clear();
+      server.probeModes = [];
+      const ok = await dropOf(t.ctx(t.a), t.a);
+      assert.equal(ok.rec, undefined, ok.rec?.dropError);
+      assert.deepEqual(server.calls, ["exists app_feat_login", "canDropSource app2", "canDropSource app", "readMarker app_feat_login", "dropDatabase app_feat_login"]);
+      assert.deepEqual(server.probeModes, ["error", "pass"]);
+
+      // The current source must exist: a from that names a missing database fails the drop, as before M12.
+      server.dbs.delete("app2");
+      const gone = fresh();
+      const dg = await dropOf(gone.ctx(gone.a), gone.a);
+      assert.equal(server.dbs.has("app_feat_login"), true);
+      assert.match(dg.rec?.dropError ?? "", /source database app2 not found/);
+
+      // Without a readable from, the recorded source must exist (main's behaviour): nothing is dropped.
+      delete process.env.WTS_T_FROM;
+      const unset = fresh();
+      const du = await dropOf(unset.ctx(unset.a), unset.a);
+      assert.equal(server.dbs.has("app_feat_login"), true);
+      assert.match(du.rec?.dropError ?? "", /source database app not found/);
+    } finally {
+      DIALECTS[type] = real;
+    }
+  });
+}
+
+test("g1Sources: the current source first and required; the recorded one may be gone only when the current one is known", () => {
+  assert.deepEqual(g1Sources("app", undefined), [{ source: "app", missingSource: "error" }]);
+  assert.deepEqual(g1Sources("app", "app"), [{ source: "app", missingSource: "pass" }]);
+  assert.deepEqual(g1Sources("app", "app2"), [{ source: "app2", missingSource: "error" }, { source: "app", missingSource: "pass" }]);
 });
 
 test("G1 at drop, review M12: a source that exists is probed as before; create still stops on a missing source", async () => {
