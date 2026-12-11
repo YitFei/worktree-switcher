@@ -60,7 +60,7 @@ test("statement builders: exact SQL for each step", () => {
   assert.equal(sql.drop("app_feat", false), 'DROP DATABASE "app_feat";');
   assert.equal(sql.drop("app_feat", true), 'DROP DATABASE "app_feat" WITH (FORCE);');
   assert.match(sql.readComment("app_feat"), /shobj_description\(oid, 'pg_database'\).*WHERE datname = E'app_feat';$/);
-  assert.match(sql.probe("app"), /rolsuper.*pg_has_role\(current_user, d\.datdba, 'MEMBER'\).*rolcreaterole.*WHERE d\.datname = E'app' AND r\.rolname = current_user;$/);
+  assert.match(sql.probe("app"), /rolsuper.*coalesce\(pg_catalog\.pg_has_role\(current_user, d\.datdba, 'MEMBER'\)::pg_catalog\.text, 'gone'\).*rolcreaterole.*FROM pg_catalog\.pg_roles r LEFT JOIN pg_catalog\.pg_database d ON d\.datname = E'app' WHERE r\.rolname = current_user;$/);
   // The dialect never alters, revokes or changes an owner; it drops only through sql.drop.
   for (const s of [sql.exists("x"), sql.create("x"), sql.comment("x", "m"), sql.readComment("x"), sql.probe("x"), sql.serverVersion()]) {
     assert.doesNotMatch(s, /\b(DROP|ALTER|REVOKE|OWNER)\b/i, s);
@@ -75,6 +75,22 @@ test("G1 probe verdict: superuser, owner, member of the owner, CREATEROLE before
   assert.equal(probeVerdict("wts_app|wts_app|false|false|true|app_owner|160004", "wts_app", "app"), null);
   assert.equal(probeVerdict("wts_app|wts_app|false|false|false|app_owner|170000\n", "wts_app", "app"), null);
   assert.throws(() => probeVerdict("", "wts_app", "app"), /source database app not found/);
+});
+
+test("G1 probe verdict, review M12: a source that does not exist is an error at create, and at drop only the role checks run", () => {
+  const gone = (sup: string, createrole: string, version: string) => `wts_app|wts_app|${sup}|gone|${createrole}||${version}`;
+  assert.throws(() => probeVerdict(gone("false", "false", "160004"), "wts_app", "app"), /source database app not found/, "create and setup: unchanged");
+  assert.throws(() => probeVerdict(gone("false", "false", "160004"), "wts_app", "app", { missingSource: "error" }), /source database app not found/);
+  assert.equal(probeVerdict(gone("false", "false", "160004"), "wts_app", "app", { missingSource: "pass" }), null);
+  assert.equal(probeVerdict(gone("true", "false", "160004"), "wts_app", "app", { missingSource: "pass" }), "wts_app is a superuser");
+  assert.match(probeVerdict(gone("false", "true", "150008"), "wts_app", "app", { missingSource: "pass" }) ?? "", /CREATEROLE, and before postgres 16/);
+  assert.match(probeVerdict("app|wts_app|false|gone|false||160004", "wts_app", "app", { missingSource: "pass" }) ?? "", /session runs as wts_app \(logged in as app\)/);
+  // "gone" only with an empty owner, and only in the member column: any other shape is unreadable.
+  for (const row of ["wts_app|wts_app|false|gone|false|app|160004", "wts_app|wts_app|false|maybe|false||160004", "wts_app|wts_app|gone|false|false||160004"]) {
+    assert.match(probeVerdict(row, "wts_app", "app", { missingSource: "pass" }) ?? "", /answer wts cannot read/, row);
+  }
+  // A present source is judged as before, whatever the option.
+  assert.equal(probeVerdict("wts_app|wts_app|false|true|false|app_owner|160004", "wts_app", "app", { missingSource: "pass" }), "wts_app is a member of app_owner, which owns app");
 });
 
 test("parse: URI and Key=Value, every field; an unreadable string is refused without showing it", () => {

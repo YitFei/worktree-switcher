@@ -25,7 +25,7 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
-import type { Conn, ConnInfo, Dialect, SetupRequest, SetupState, SetupStep } from "./dialect.js";
+import type { Conn, ConnInfo, Dialect, ProbeOptions, SetupRequest, SetupState, SetupStep } from "./dialect.js";
 import { roleMarker } from "./guards.js";
 import { tools, type ToolCall } from "./run-tool.js";
 
@@ -315,7 +315,7 @@ function few(items: string[]): string {
 }
 
 /** The G1 verdict for the probe's session (6a): null only for a full answer, as `user` itself, with only the read set on the source. */
-export function probeVerdict(rows: string[][], user: string, source: string): string | null {
+export function probeVerdict(rows: string[][], user: string, source: string, opts: ProbeOptions = {}): string | null {
   let a: ProbeAnswer;
   try {
     a = parseProbe(rows);
@@ -323,7 +323,9 @@ export function probeVerdict(rows: string[][], user: string, source: string): st
     return (e as Error).message;
   }
   if (userOf(a.currentUser) !== user || userOf(a.sessionUser) !== user) return `the session runs as ${a.currentUser} (logged in as ${a.sessionUser}), not as ${user}`;
-  if (!a.sourceVisible) throw new Error(`source database ${source} not found on the server (or ${user} cannot see it)`);
+  // Review M12, at drop: a source the user cannot see is gone or out of its reach; either way the
+  // verdict below still reads every grant it has (global, roles, patterns that would cover the source).
+  if (!a.sourceVisible && opts.missingSource !== "pass") throw new Error(`source database ${source} not found on the server (or ${user} cannot see it)`);
   return grantsVerdict(a.grants, a.roles, granteeOf(a.currentUser), user, source);
 }
 
@@ -465,8 +467,8 @@ export const mysql: Dialect = {
     }
   },
 
-  async canDropSource(conn, source) {
-    return probeVerdict(await query(conn, sql.probe(source)), conn.info.user, source);
+  async canDropSource(conn, source, opts) {
+    return probeVerdict(await query(conn, sql.probe(source)), conn.info.user, source, opts);
   },
 
   async exists(conn, database) {

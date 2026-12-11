@@ -29,6 +29,8 @@ class FakeServer {
   dbs = new Map<string, { marker: string | null }>([["app", { marker: null }], ["postgres", { marker: null }]]);
   calls: string[] = [];
   canDrop: string | null = null;
+  /** The `missingSource` of each G1 probe that got an answer. */
+  probeModes: string[] = [];
   fail: Partial<Record<"checkTools" | "exists" | "createDatabase" | "writeMarker" | "snapshot" | "dropDatabase", string>> = {};
   /** Every error message and log line carries the connection string (a tool that echoes it). */
   leaky = false;
@@ -55,8 +57,11 @@ function fakeDialect(s: FakeServer): Dialect {
     async checkTools(conn) {
       call("checkTools", conn);
     },
-    async canDropSource(conn, source) {
+    async canDropSource(conn, source, opts) {
       call("canDropSource", conn, source);
+      // As the real dialects: a source that is not there is an error unless the caller says "pass" (review M12).
+      if (!s.dbs.has(source) && opts?.missingSource !== "pass") throw new Error(`source database ${source} not found on the server (or the probe could not read it)`);
+      s.probeModes.push(opts?.missingSource ?? "error");
       return s.canDrop;
     },
     async exists(conn, db) {
@@ -413,6 +418,59 @@ test("G1 at drop (13b review M7): a role that can drop the source drops nothing;
   assert.ok(!server.calls.includes("canDropSource app"), server.calls.join(","));
   assert.equal(dw.rec, undefined);
   assert.equal(server.dbs.has("app_feat_login"), false);
+});
+
+test("G1 at drop, review M12: the copy of a source that no longer exists is dropped after the marker check; the role is still probed", async () => {
+  const { a, store, ctx } = setup();
+  forge(store, a, {});
+  copy(store, a, "app_feat_login");
+  server.dbs.delete("app"); // the developer dropped the source
+  server.calls = [];
+  const d = await dropOf(ctx(a), a);
+  assert.equal(d.rec, undefined, d.rec?.dropError);
+  assert.equal(server.dbs.has("app_feat_login"), false);
+  assert.deepEqual(server.calls, ["exists app_feat_login", "canDropSource app", "readMarker app_feat_login", "dropDatabase app_feat_login"]);
+  assert.deepEqual(server.probeModes, ["pass"]);
+
+  // The probe still decides: a role it flags drops nothing, source or no source.
+  const f = setup();
+  forge(f.store, f.a, {});
+  copy(f.store, f.a, "app_feat_login");
+  server.dbs.delete("app");
+  server.canDrop = "wts_app is a superuser";
+  const df = await dropOf(f.ctx(f.a), f.a);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.match(df.rec?.dropError ?? "", /^role wts_app can drop the source database app \(wts_app is a superuser\)/);
+  assert.ok(!server.calls.some((c) => /^(readMarker|dropDatabase)/.test(c)), server.calls.join(","));
+
+  // The marker check still runs: a copy without the marker is refused, not dropped.
+  const m = setup();
+  forge(m.store, m.a, {});
+  server.dbs.set("app_feat_login", { marker: null });
+  server.dbs.delete("app");
+  server.canDrop = null;
+  const dm = await dropOf(m.ctx(m.a), m.a);
+  assert.equal(server.dbs.has("app_feat_login"), true);
+  assert.equal(dm.rec?.phase, "refused");
+});
+
+test("G1 at drop, review M12: a source that exists is probed as before; create still stops on a missing source", async () => {
+  const { a, store, ctx } = setup();
+  forge(store, a, {});
+  copy(store, a, "app_feat_login");
+  server.canDrop = null;
+  const d = await dropOf(ctx(a), a);
+  assert.equal(d.rec, undefined);
+  assert.ok(server.calls.includes("canDropSource app"), server.calls.join(","));
+  assert.deepEqual(server.probeModes, ["pass"], "the probe ran and answered for the present source");
+
+  const c = setup();
+  server.dbs.delete("app");
+  server.calls = [];
+  const r = await run(() => ensureResources(c.ctx(c.a)));
+  assert.match(r.error?.message ?? "", /source database app not found/);
+  assert.equal(readResourceMap(c.store.dir)[c.a], undefined);
+  assert.ok(!server.calls.some((x) => /^(createDatabase|snapshot)/.test(x)), server.calls.join(","));
 });
 
 // ---- G4: hard refusals (no server call)------------------------------------------------------

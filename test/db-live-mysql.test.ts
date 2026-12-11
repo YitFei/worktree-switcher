@@ -145,6 +145,16 @@ test("isolation, docker mode: the container's own MYSQL* variables are read (nam
   assert.ok(t.unset.every((n) => /^(PG|MYSQL|LIBMYSQL_)/i.test(n)));
 });
 
+test("G1 probe, review M12: a source that does not exist is an error at create and no reason at drop; root is still refused there", { skip }, async () => {
+  const gone = "wts_live_m12_gone";
+  assert.equal(await mysql.exists(conn("WTS_CI_SUPERUSER"), gone), false);
+  await assert.rejects(mysql.canDropSource(conn("WTS_DB_URL"), gone), /source database wts_live_m12_gone not found/);
+  assert.equal(await mysql.canDropSource(conn("WTS_DB_URL"), gone, { missingSource: "pass" }), null);
+  assert.match((await mysql.canDropSource(conn("WTS_CI_SUPERUSER"), gone, { missingSource: "pass" })) ?? "", /root has global privileges/);
+  assert.equal(await mysql.canDropSource(conn("WTS_DB_URL"), "app", { missingSource: "pass" }), null);
+  assert.notEqual(await mysql.canDropSource(conn("DEV_DB_URL"), "app", { missingSource: "pass" }), null, "the source owner is still refused");
+});
+
 test("G1 probe against real grants: wts_app passes; root, ALL on the source, a covering pattern and a role do not, and such users really can change the source", { skip }, async () => {
   assert.equal(await mysql.canDropSource(conn("WTS_DB_URL"), "app"), null);
   assert.equal(await mysql.canDropSource(conn("WTS_DB_URL", { docker: true }), "app"), null);

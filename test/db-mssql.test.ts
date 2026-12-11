@@ -178,6 +178,24 @@ test("G1 probe (13d review B7): a session that is not the admin login, or an ans
   assert.match(probe(SERVER_ROW({ owner: "" })) ?? "", /not found on the server/);
 });
 
+test("G1 probe, review M12: at drop a source that is not found is no reason by itself; the server rights, chaining and the session are still checked", () => {
+  const atDrop = (s: string, d = NO_ACCESS) => probeVerdict(`${s}
+${d}
+`, "wts_app", "app", { missingSource: "pass" });
+  assert.match(probeVerdict(`${SERVER_ROW({ owner: "" })}
+${NO_ACCESS}
+`, "wts_app", "app", { missingSource: "error" }) ?? "", /not found on the server/);
+  assert.equal(atDrop(SERVER_ROW({ owner: "" })), null);
+  assert.match(atDrop(SERVER_ROW({ owner: "", tokens: "SQL LOGIN:wts_app,SERVER ROLE:sysadmin" })) ?? "", /member of server role sysadmin/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", perms: "CONNECT SQL,ALTER ANY DATABASE" })) ?? "", /server right ALTER ANY DATABASE/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", grants: "1" })) ?? "", /rights on other logins/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", chaining: "1" })) ?? "", /ownership chaining is on/);
+  assert.match(atDrop(SERVER_ROW({ owner: "", session: "sa" })) ?? "", /logged in as sa/);
+  // Can open the source but not see it in sys.databases: its rights there are still checked.
+  assert.match(atDrop(SERVER_ROW({ owner: "" }), DB_ROW({ tokens: "SQL USER:wts_app,ROLE:public,ROLE:db_owner" })) ?? "", /member of db_owner in app/);
+  assert.match(atDrop(SERVER_ROW({ owner: "" }).replace("|0|.", "|x|.")) ?? "", /answer wts cannot read/);
+});
+
 test("the probe opens the source only when the login can (HAS_DBACCESS), so a login without a user there gets a row, not an error", () => {
   const p = sql.probe("app");
   assert.match(p, /\nIF HAS_DBACCESS\(N'app'\) = 1 EXEC \(N'USE \[app\]; SELECT N''wts\|'' \+ \(N''1''\)/);

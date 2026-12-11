@@ -93,6 +93,16 @@ test("7p clone: the marker written by the signed procedure (over any the source 
   assert.equal(await mssql.exists(c, MK), false);
 });
 
+test("G1 probe, review M12: a source that does not exist is a reason at create and none at drop; sa is still refused there", { skip }, async () => {
+  const gone = "wts_live_m12_gone";
+  assert.equal(await mssql.exists(conn("WTS_CI_MS_SUPERUSER"), gone), false);
+  assert.match((await mssql.canDropSource(conn("WTS_MS_DB_URL"), gone)) ?? "", /source database wts_live_m12_gone not found/);
+  assert.equal(await mssql.canDropSource(conn("WTS_MS_DB_URL"), gone, { missingSource: "pass" }), null);
+  assert.match((await mssql.canDropSource(conn("WTS_CI_MS_SUPERUSER"), gone, { missingSource: "pass" })) ?? "", /sa is a member of server role sysadmin|sa has the server right/);
+  assert.equal(await mssql.canDropSource(conn("WTS_MS_DB_URL"), "app", { missingSource: "pass" }), null);
+  assert.equal(await mssql.canDropSource(conn("MS_DEV_DB_URL"), "app", { missingSource: "pass" }), "app owns app");
+});
+
 test("G1 probe on the real server: wts_app cannot drop app; sa, the owner and logins with stronger rights are refused", { skip }, async () => {
   assert.equal(await mssql.canDropSource(conn("WTS_MS_DB_URL"), "app"), null);
   // Review B3: with ownership chaining on (the server option, or DB_CHAINING on the source) the probe refuses.
