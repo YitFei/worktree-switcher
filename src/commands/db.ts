@@ -199,8 +199,61 @@ export async function applyDbSetup(p: SetupPlan, superuser: (p: SetupPlan) => Pr
 /** The terminal, replaced by tests. */
 export const promptSources = {
   isTTY: (): boolean => Boolean(process.stdin.isTTY),
-  ask: (question: string, hidden: boolean): Promise<string> => ask(question, hidden),
+  ask: (question: string, hidden: boolean): Promise<string> => promptLine(question, hidden),
 };
+
+/** What `promptLine` reads from and writes to: a terminal's stdin (raw mode) and stderr. */
+export interface PromptIO {
+  input: NodeJS.ReadableStream & { setRawMode?: (on: boolean) => unknown };
+  output: { write(s: string): unknown };
+}
+
+/**
+ * One line from the terminal, in raw mode so that wts, not the terminal, decides what is shown and
+ * what Ctrl+C does: a visible answer is echoed as typed, a `hidden` one echoes nothing (not even
+ * `*`). Backspace removes the last character, Enter ends the line, Ctrl+C or the end of the input
+ * rejects with "cancelled" (exit 2) before anything is returned, other control characters are
+ * ignored. Raw mode is switched off again on every way out.
+ */
+export function promptLine(question: string, hidden: boolean, io: PromptIO = { input: process.stdin, output: process.stderr }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const { input, output } = io;
+    output.write(question);
+    let text = "";
+    const raw = typeof input.setRawMode === "function";
+    if (raw) input.setRawMode!(true);
+    input.setEncoding("utf8");
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      input.off("data", onData);
+      input.off("end", onEnd);
+      if (raw) input.setRawMode!(false);
+      input.pause();
+      output.write("\n");
+      if (err) reject(err);
+      else resolve(text);
+    };
+    const onEnd = () => done(new WtsError("cancelled", 2));
+    const onData = (chunk: string | Buffer) => {
+      for (const c of String(chunk)) {
+        if (c === "\u0003") return done(new WtsError("cancelled", 2));
+        if (c === "\r" || c === "\n") return done();
+        if (c === "\u007f" || c === "\b") {
+          if (text.length > 0 && !hidden) output.write("\b \b");
+          text = [...text].slice(0, -1).join("");
+        } else if (c >= " ") {
+          text += c;
+          if (!hidden) output.write(c);
+        }
+      }
+    };
+    input.on("data", onData);
+    input.on("end", onEnd);
+    input.resume();
+  });
+}
 
 /**
  * 8b3: where the superuser comes from. `--superuser-env NAME` reads only this process's environment
@@ -220,36 +273,6 @@ export function superuserFrom(superuserEnv: string | undefined): (p: SetupPlan) 
     const password = await promptSources.ask("password: ", true);
     return { user, password };
   };
-}
-
-/** One line from the terminal; `hidden` echoes nothing (raw mode). */
-function ask(question: string, hidden: boolean): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const input = process.stdin;
-    process.stderr.write(question);
-    let text = "";
-    const raw = hidden && typeof input.setRawMode === "function";
-    if (raw) input.setRawMode(true);
-    input.setEncoding("utf8");
-    input.resume();
-    const done = (err?: Error) => {
-      input.off("data", onData);
-      if (raw) input.setRawMode(false);
-      input.pause();
-      process.stderr.write(hidden ? "\n" : "");
-      if (err) reject(err);
-      else resolve(text);
-    };
-    const onData = (chunk: string) => {
-      for (const c of chunk) {
-        if (c === "\u0003") return done(new WtsError("cancelled", 2));
-        if (c === "\r" || c === "\n") return done();
-        if (c === "\u007f" || c === "\b") text = text.slice(0, -1);
-        else text += c;
-      }
-    };
-    input.on("data", onData);
-  });
 }
 
 function request(p: SetupPlan): SetupRequest {

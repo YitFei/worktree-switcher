@@ -9,8 +9,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, test } from "node:test";
-import { applyDbSetup, NO_DATABASE, planDbSetup, setupSqlText, superuserFrom, promptSources, type SetupLine } from "../src/commands/db.js";
+import { applyDbSetup, NO_DATABASE, planDbSetup, promptLine, setupSqlText, superuserFrom, promptSources, type PromptIO, type SetupLine } from "../src/commands/db.js";
 import { dockerSources } from "../src/db/docker.js";
 import { envSources } from "../src/db/env-ref.js";
 import { pgPrintSql, pgSetupPlan, pgSetupState, roleMarker, setupSql, sql } from "../src/db/postgres.js";
@@ -138,6 +139,100 @@ test("8b3: without --superuser-env and without a terminal, setup stops before as
   } finally {
     promptSources.isTTY = tty;
   }
+});
+
+// ---- 8b3: the hidden superuser prompt (owner, 2026-12-11: the password only from this prompt) ---
+
+/** A fake terminal: stdin with raw mode recorded, and everything written to stderr. */
+function fakeTerminal(): { io: PromptIO; input: PassThrough; raw: boolean[]; shown: () => string } {
+  const input = new PassThrough();
+  const raw: boolean[] = [];
+  let out = "";
+  const io: PromptIO = { input: Object.assign(input, { setRawMode: (on: boolean) => raw.push(on) }), output: { write: (s: string) => (out += s) } };
+  return { io, input, raw, shown: () => out };
+}
+const typed = (input: PassThrough, ...chunks: string[]) => setImmediate(() => chunks.forEach((c) => input.write(c)));
+
+test("8b3 prompt: a hidden answer echoes nothing, backspace removes a character, Enter ends it; raw mode on, then off", async () => {
+  const t = fakeTerminal();
+  const answer = promptLine("password: ", true, t.io);
+  typed(t.input, "Su-Pa5", "x", "\u007f", "5word\b", "d", "\r", "ignored after Enter");
+  assert.equal(await answer, "Su-Pa55word");
+  assert.equal(t.shown(), "password: \n", "only the question and a newline: no character, no *");
+  assert.deepEqual(t.raw, [true, false]);
+  // Windows consoles send \b for backspace, others \x7f; a line feed ends the line too.
+  const u = fakeTerminal();
+  const second = promptLine("password: ", true, u.io);
+  typed(u.input, "ab\bc\u001b\n");
+  assert.equal(await second, "ac", "control characters (ESC) are not part of the answer");
+});
+
+test("8b3 prompt: a visible answer (the user name) is echoed as typed, backspace erases on screen", async () => {
+  const t = fakeTerminal();
+  const answer = promptLine("user [postgres]: ", false, t.io);
+  typed(t.input, "postgrez", "\u007f", "s\r");
+  assert.equal(await answer, "postgres");
+  assert.equal(t.shown(), "user [postgres]: postgrez\b \bs\n");
+  assert.deepEqual(t.raw, [true, false]);
+});
+
+test("8b3 prompt: Ctrl+C or the end of the input cancels (exit 2), raw mode is switched off", async () => {
+  for (const end of ["\u0003", null]) {
+    const t = fakeTerminal();
+    const answer = promptLine("password: ", true, t.io);
+    setImmediate(() => (end === null ? t.input.end("secr") : t.input.write(`secr${end}et\r`)));
+    await assert.rejects(answer, (e: Error & { exitCode?: number }) => e.message === "cancelled" && e.exitCode === 2);
+    assert.deepEqual(t.raw, [true, false]);
+    assert.ok(!t.shown().includes("secr"));
+  }
+});
+
+/** Setup with the superuser typed at the prompt (no --superuser-env), on a fake terminal. */
+async function promptedRun(dir: string, keys: string[]): Promise<{ r: Awaited<ReturnType<typeof setupRun>>; shown: string }> {
+  const t = fakeTerminal();
+  const real = { ...promptSources };
+  promptSources.isTTY = () => true;
+  promptSources.ask = (q, hidden) => {
+    const answer = promptLine(q, hidden, t.io);
+    typed(t.input, keys.shift() ?? "\u0003");
+    return answer;
+  };
+  try {
+    return { r: await setupRun(dir, ""), shown: t.shown() };
+  } finally {
+    Object.assign(promptSources, real);
+  }
+}
+
+test("8b3 prompt: Ctrl+C at the password stops setup before any connection as the superuser; nothing created or saved", async () => {
+  const dir = repo({ resources: { db: DB }, services: SERVICES });
+  const { r, shown } = await promptedRun(dir, ["\r", "Su-Pa5\u0003"]);
+  assert.equal(r.error?.message, "cancelled");
+  assert.equal((r.error as { exitCode?: number }).exitCode, 2);
+  assert.ok(calls.every((c) => c.argv[1] === "--version"), "only the tool check ran (8b2 comes before the prompt)");
+  assert.deepEqual(r.lines.map((l) => l.text), ["tools: psql, pg_dump, pg_restore 16 on PATH: ok"]);
+  assert.equal(userEnv.size, 0);
+  assert.equal(shown, "superuser for this run only, not stored. user [postgres]: \npassword: \n");
+});
+
+test("8b3 prompt: the typed superuser is used for the run only: in PGPASSWORD, never on argv, stdin, a line, the terminal, an error, wts.json or the store", async () => {
+  const dir = repo({ resources: { db: DB }, services: SERVICES });
+  const { r, shown } = await promptedRun(dir, ["\r", `${SU_PW}\r`]);
+  assert.equal(r.error, undefined, r.error?.message);
+  assert.ok(r.lines.some((l) => l.text === "superuser postgres: ok (used for this run only, not stored)"), "the default user");
+  assert.equal(shown, "superuser for this run only, not stored. user [postgres]: \npassword: \n");
+  const suCalls = calls.filter((c) => c.argv[0] === "psql" && c.argv[c.argv.indexOf("-U") + 1] === "postgres");
+  assert.ok(suCalls.length > 0 && suCalls.every((c) => c.env?.PGPASSWORD === SU_PW), "only in PGPASSWORD");
+  const everything = [shown, JSON.stringify(r.lines), userEnv.get("WTS_T_ADMIN") ?? "", ...calls.map((c) => c.argv.join(" ")), ...calls.map((c) => c.stdin ?? ""), fs.readFileSync(path.join(dir, "wts.json"), "utf8")];
+  for (const text of everything) assert.ok(!text.includes(SU_PW), text);
+  assert.ok(!fs.existsSync(path.join(dir, ".git", "wts", "resources.json")));
+  // An error that carries the typed password (e.g. a tool echoing its environment) is redacted.
+  const failing = repo({ resources: { db: DB }, services: SERVICES });
+  const run = tools.run;
+  tools.run = async (call, timeoutSec) => (call.env?.PGPASSWORD === SU_PW ? Promise.reject(new Error(`psql: failed with PGPASSWORD=${SU_PW}`)) : run(call, timeoutSec));
+  const bad = await promptedRun(failing, ["postgres\r", `${SU_PW}\r`]);
+  assert.ok(bad.r.error, "it failed");
+  assert.ok(!bad.r.error!.message.includes(SU_PW), bad.r.error!.message);
 });
 
 // ---- the run: superuser for this run only; second run unchanged --------------------------------
