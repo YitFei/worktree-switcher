@@ -19,6 +19,13 @@ All notable changes are listed here. The format follows
   the password not at all; Backspace, Enter, and Ctrl+C or the end of input (cancels, exit 2, before
   any connection as the superuser) are handled the same on every terminal.
 
+### Changed
+- README "Database snapshots": people run `wts db setup` with no flag, in their own terminal and
+  never through a coding agent, and type the superuser at the hidden prompt; it is never stored.
+  `--superuser-env NAME` stays, for CI and scripted setups only, with the variable set for that one
+  shell and removed after, never saved as a user variable. The "Try it" steps no longer put the
+  superuser in `WTS_SUPERUSER`.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

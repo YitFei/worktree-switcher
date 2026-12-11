@@ -110,7 +110,7 @@ Build in the order of the slices (README section 13), each about 200 lines with 
   - Known limits not repeated in the README: refused records that nest their reason on retry (13d), G5.3 message lists a port twice, a recreated container makes its copies refused (mentioned), mysql option file may stay in the container after a SIGKILL (13g), a direct `wts_clone_v1` call leaves its `.bak` and could fill the disk (mentioned, not the disk).
 
 - 13e known limits (not fixed):
-  - Done 2026-12-11 (PR #18): the superuser prompt is unit-tested and was run once in a real pseudo-console. Open: the owner's decision (password only through the prompt) is not yet reflected in the README, which still shows `--superuser-env` for people (sections "Database snapshots" and "Try it" step 6); `--superuser-env` is still needed by the CI jobs. Whether to keep it for CI only is for the owner.
+  - Done 2026-12-11 (PR #18): the superuser prompt is unit-tested and was run once in a real pseudo-console. Owner decision (2026-12-11, via Eren): `--superuser-env` stays for CI and scripted setups only (variable set for that one shell, removed after, never saved); the README now tells people to run `wts db setup` with no flag in their own terminal, never through an agent (PR #18).
   - `--print-sql` needs no superuser and so cannot know the role's current state: it prints every statement with the condition it runs under, not the exact list a run would execute.
   - Setup checks tools are present (8b2) but not `pg_dump` major >= server major; create still checks that (host mode only matters).
   - Saving to the user environment is Windows only; elsewhere setup refuses and says to set the variable and pass `--no-save-env`.
