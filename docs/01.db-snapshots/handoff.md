@@ -67,6 +67,10 @@
   - Known limits: a direct `wts_clone_v1` call (outside wts) leaves its `wts-clone-<copy>-<guid>.bak`, also after a failed RESTORE, and a login calling it in a loop could fill the disk (review minor 1); all copies share one owner login (README 7p residual).
 - **13i is built** (docs only, draft PR into main): README.md "Database snapshots" (setup, wts.json fields, how a worktree gets and loses its copy, a 9-step "Try it" for each engine) and "Hardening" (restricted role per engine, trusted source (7m), the MySQL TRIGGER/EVENT limit, `log_bin_trust_function_creators`, the copy-name prefix, mssql ownership chaining and the shared copy owner, the `.bak` of a direct clone call, mssql host mode, what wts cannot close); two rows in the Commands table; CHANGELOG `[Unreleased]` (feature, guards, `wts prune --yes` as a change, known limits). Every command and field was checked against `src/cli.ts`, `src/config.ts`, `src/commands/db.ts`, `src/db/*.ts` and the CI scripts `test/ci/*.sh`; the wts.json and the proposal shown come from a real run of the built CLI on a fixture repo (postgres and mysql, 2026-12-09).
   - Not run: the "Try it" steps end to end against real servers (CI does the same commands; the checklist itself was not followed on a clean machine); the `wts switch` and `wts remove` output lines are quoted from the code and CI scripts, not from a new run.
+- **Follow-ups 2026-12-11** ([PR #18](https://github.com/YitFei/worktree-switcher/pull/18), draft; owner's choice of three items):
+  - Superuser prompt (owner decision 2026-12-11: the superuser password only through the hidden prompt, never stored): `promptLine` in `src/commands/db.ts` reads both answers in raw mode through an injectable `PromptIO` (user name echoed, password not at all; Backspace ``/``, Enter, Ctrl+C and end of input cancel with exit 2; other control characters ignored; raw mode off on every way out). Tests in `test/db-setup.test.ts` ("8b3 prompt: ..."). Real run on 2026-12-11 in a Windows pseudo-console (ConPTY through pywinpty, in a temporary venv outside the repo, removed after) against a throwaway `postgres:16` container on 127.0.0.1:55439 with `--auth=scram-sha-256`: Ctrl+C (exit 2, no role), a wrong password (refused by the server, no role), the right one with a Backspace-corrected typo (role created with the marker); no password in the transcript, the container log, the fixture's `.git` or wts.json; container and fixture removed. Transcript in PR #18.
+  - M12: `Dialect.canDropSource(conn, source, { missingSource: "pass" })` at drop. Postgres's probe is a LEFT JOIN (`pg_database` is readable by every role, so no row means gone) and still refuses a superuser and pre-16 CREATEROLE; mysql still reads every grant (global, roles, patterns that would cover the source) when the source is not visible; mssql still checks the session, server roles and rights, grants on logins, chaining and, when it can open the source, its rights there. Create and setup keep the not-found error. Driver tests plus live tests per engine (run in the CI db jobs).
+  - M17: `otherRoleAdvice` in `guards.ts`, used by all three dialects for the 7n marker refusal and the G8.4 refusals: name a new role in the admin variable (setup creates it); "remove the variable" only when the refused role is not the default `wts_<source>`.
 - Everything else is design only. The design was written against commit `b116f9f`, so check each file and line reference in the README against the current code before building.
 - The database code is not verified by a real run. Every "verified" label in the README means "verified from documentation"; "inferred" and "unknown" items are settled by the CI jobs of slices 13d-13h.
 
@@ -106,7 +110,7 @@ Build in the order of the slices (README section 13), each about 200 lines with 
   - Known limits not repeated in the README: refused records that nest their reason on retry (13d), G5.3 message lists a port twice, a recreated container makes its copies refused (mentioned), mysql option file may stay in the container after a SIGKILL (13g), a direct `wts_clone_v1` call leaves its `.bak` and could fill the disk (mentioned, not the disk).
 
 - 13e known limits (not fixed):
-  - The superuser prompt (hidden password, raw mode) is not unit-tested and was not used in the real run (`--superuser-env` was); try it once by hand in a terminal.
+  - Done 2026-12-11 (PR #18): the superuser prompt is unit-tested and was run once in a real pseudo-console. Open: the owner's decision (password only through the prompt) is not yet reflected in the README, which still shows `--superuser-env` for people (sections "Database snapshots" and "Try it" step 6); `--superuser-env` is still needed by the CI jobs. Whether to keep it for CI only is for the owner.
   - `--print-sql` needs no superuser and so cannot know the role's current state: it prints every statement with the condition it runs under, not the exact list a run would execute.
   - Setup checks tools are present (8b2) but not `pg_dump` major >= server major; create still checks that (host mode only matters).
   - Saving to the user environment is Windows only; elsewhere setup refuses and says to set the variable and pass `--no-save-env`.
@@ -119,7 +123,7 @@ Build in the order of the slices (README section 13), each about 200 lines with 
   - `tools.pipe` timeout kills the local `docker exec`; the pg_dump inside the container may run on until it notices the closed pipe (inferred).
   - Host mode and the client/server version check ran only against stubbed tools (no host client tools on this machine). For B3 this means the host-mode `dropEnv` path (inherited `PGOPTIONS` / `PGCLIENTENCODING` removed) is unit-tested (`toolEnv`) but not run against a server; docker mode was proven on a real server.
   - The G1 probe flags CREATEROLE only before postgres 16 (inferred: postgres 16 changed CREATEROLE so it no longer grants membership in any role; recalled, not checked against the docs or a 15 server here). The 13d review checked the 16 case of a CREATEROLE role that created the owner role: the probe catches it.
-  - Review M12: under `guard: "server"`, when the recorded source no longer exists, the G1 probe at drop throws ("source database ... not found"), the drop is `failed`, and every `wts prune --yes` retry fails the same way, so copies of a removed source cannot be dropped by wts. Fail-safe (nothing is dropped wrongly). A possible fix: a missing source cannot be dropped, so the drop may go on to the marker check.
+  - Review M12: fixed 2026-12-11 (PR #18, see "Where it stands"). Not run end to end against a real server with a removed source (the live probe tests run the missing-source probe on each engine in CI; the drop path is a driver test).
   - B4/B5/M13 real run (2026-12-08, `insighthub-postgres-1`): docker mode only. Host mode's `PGOPTIONS` pin is unit-tested (`toolEnv`), not run against a server (no host client tools). B5 was shown with a fake remote context in a temporary `DOCKER_CONFIG`, not a real remote engine.
   - G5.4 binds a copy to its container ID, so a container that is recreated (for example `docker compose down` and `up`, the same volume) makes every existing copy in it refused: each then needs a person (`wts prune` lists it, never drops it). Safe, and a cost of binding to the container; a person can drop such a copy by hand after checking it, then `wts prune --forget-refused` forgets the record (13e, review M14).
   - B5/B8/B7/B6 real run (2026-12-08, `insighthub-postgres-1`): only one Docker engine on this machine, so "another engine" was shown with a record carrying another engine ID, not a second daemon; the remote pipe was refused before docker dialed it. The B6 restore ran as a restricted throwaway role (CREATEDB, `pg_read_all_data`); that the CHECK function runs as that role is shown by an insert into the copy, not by capturing its NOTICE during the restore.
@@ -131,7 +135,8 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 - 13c's `wts db add` refuses any other `wts db` subcommand; 13e adds `setup` to the same `case "db"` in `cli.ts`.
 
 - `npm ci` on Linux refuses the root package because of `"os": ["win32"]` (EBADPLATFORM, 13f's first CI run); the `db` job uses `npm ci --force`. Whether `npm install -g` of the published package works on Linux or macOS is not checked.
-- 13f known limits: the CI job is postgres 16 only (the G1 probe's pre-16 CREATEROLE branch is not run against a 15 server); the superuser prompt is still untested (CI uses `--superuser-env`).
+- 13f known limits: the CI job is postgres 16 only (the G1 probe's pre-16 CREATEROLE branch is not run against a 15 server); CI uses `--superuser-env`, the prompt was run once by hand (PR #18).
+- 13e review M17: fixed 2026-12-11 (PR #18).
 - MySQL: README 9c lists what CI verified on 8.0.46 and 8.4.13 and what is still not verified (9.x, MariaDB, MYSQL_PWD).
 - 13g known limits (not fixed):
   - Trigger/event limit (above, owner's option A): proven in CI, written for 13i's Hardening.
@@ -147,6 +152,12 @@ Build in the order of the slices (README section 13), each about 200 lines with 
 - Whether the layer-3 agent hook is built is outside this repo (decision 7e).
 
 ## Decisions made
+
+Follow-ups 2026-12-11 (reversible; details in PR #18 "Decisions made"):
+- The user-name answer is read in raw mode too (echoed by wts), so Ctrl+C is handled by wts the same way at both prompts.
+- M12 is an option of the dialect's probe (`missingSource: "pass"`), not a driver-side `exists()` before the probe: mysql's `exists()` sees only databases the user has a right on, so a driver-side check would skip the probe for a source that exists but is hidden; the dialect keeps every check that needs no source.
+- M17 also changes the G8.4 refusals' advice (same loop: "remove the admin variable" for the default role), and mysql's 7n messages, through one shared `otherRoleAdvice`.
+- `SetupRequest` gained optional `adminEnv` and `defaultRole`; `planDbSetup` always sets them.
 
 13b (reversible; details in the 13b PR "Decisions made"):
 - A record refused once is never dropped by wts again, even when every guard passes later; prune and remove only check whether it is gone, then forget it (`refusedBefore`).

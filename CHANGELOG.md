@@ -6,6 +6,19 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `wts prune --yes` / `wts remove` under `guard: "server"`: when a copy's source database no longer
+  exists, the drop is no longer stuck on "source database ... not found". The G1 probe at drop still
+  checks the admin role (superuser, global rights, server roles, session), then the marker check and
+  every other guard run as before. Create and `wts db setup` still stop on a missing source.
+  PostgreSQL, MySQL and SQL Server.
+- `wts db setup`: when the refused role (user, login) is the default `wts_<source>`, the advice no
+  longer says to remove the admin variable (that led back to the same refusal); it says to name a
+  new role in the admin variable, which setup then creates.
+- `wts db setup`'s superuser prompt reads both answers in raw mode: the user name is echoed as typed,
+  the password not at all; Backspace, Enter, and Ctrl+C or the end of input (cancels, exit 2, before
+  any connection as the superuser) are handled the same on every terminal.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
