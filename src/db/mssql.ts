@@ -23,7 +23,7 @@ import crypto from "node:crypto";
 import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
 import type { Conn, ConnInfo, Dialect, ProbeOptions, SetupRequest, SetupStep } from "./dialect.js";
-import { roleMarker } from "./guards.js";
+import { otherRoleAdvice, roleMarker } from "./guards.js";
 import { tools, type ToolCall } from "./run-tool.js";
 
 /** Seconds for one statement batch (catalog reads, marker, drop). The clone gets the resource's timeout. */
@@ -650,7 +650,7 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   const { role, source } = req;
   const steps: SetupStep[] = [];
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const refuse = (why: string) => new WtsError(`wts db setup: login ${role} ${why}; setup never adopts such a login and never revokes anything. Use another login: remove the admin variable (setup then makes wts_${source}) or name another user in it`, 2);
+  const refuse = (why: string) => new WtsError(`wts db setup: login ${role} ${why}; setup never adopts such a login and never revokes anything. Use another login: ${otherRoleAdvice(req, "login")}`, 2);
   if (s.chaining) throw new WtsError(`wts db setup: ${chainingReason(source)}`, 2); // guard:G8.B3
   const procs = procSteps(s.procs, role);
   const record: SetupStep = { status: "aligned", text: `recorded source ${source} for ${role} on master.dbo.${CLONE}`, sql: setupSql.recordSource(role, source) };
@@ -662,7 +662,7 @@ export function msSetupPlan(s: MsSetupState, req: SetupRequest): SetupStep[] {
   // Decision 7n: only a login setup created is ever changed. The admin variable comes from an
   // environment an agent may write, so it could name any existing login; without the marker it is
   // refused before any statement runs, whatever its rights.
-  if (l.marker !== roleMarker(role)) throw new WtsError(`wts db setup: login ${role} already exists and was not created by wts db setup (it has no wts login marker), so setup does not change it. Name a login that does not exist yet in the admin variable, or remove the variable so setup creates wts_${source}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
+  if (l.marker !== roleMarker(role)) throw new WtsError(`wts db setup: login ${role} already exists and was not created by wts db setup (it has no wts login marker), so setup does not change it. To go on, ${otherRoleAdvice(req, "login")}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
   // G8 rule 4: a marked login that could drop, copy or write files itself is reported, never changed or revoked (7p).
   if (l.serverRoles.length > 0) throw refuse(`is a member of server role ${l.serverRoles.join(", ")}`); // guard:G8.4
   if (same(s.owner, role)) throw refuse(`owns ${source}`); // guard:G8.4

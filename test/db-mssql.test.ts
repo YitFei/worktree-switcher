@@ -427,6 +427,9 @@ test("decision 7n: an existing login without the wts login marker is refused by 
   for (const marker of ["", "wts-role:v1:{\"role\":\"other\",\"by\":\"wts db setup\"}", `${roleMarker("wts_app")} `]) {
     assert.throws(() => plan(roleRows({ marker })), (e: Error & { exitCode?: number }) => /login wts_app already exists and was not created by wts db setup/.test(e.message) && e.exitCode === 2, marker);
   }
+  // Review M17: wts_app is the default login for source app, so removing the variable is not offered.
+  assert.throws(() => plan(roleRows({ marker: "" })), (e: Error) => e.message.includes("To go on, set the admin variable to a connection string for a login that does not exist yet") && !/remove/.test(e.message));
+  assert.throws(() => plan(roleRows({ roles: "sysadmin" })), (e: Error) => e.message.endsWith("Use another login: set the admin variable to a connection string for a login that does not exist yet (same server, its user and a password; setup creates it) and run setup again"));
 });
 
 test("G8 rule 4 (7p): a marked login that could copy, back up or drop by itself, or serves another source, is refused, never changed", () => {

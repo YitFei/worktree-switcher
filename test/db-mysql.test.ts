@@ -418,6 +418,12 @@ test("setup 7n: an existing user without the marker, with another account, or wi
     assert.throws(() => mySetupPlan(state({ accounts: [["%", attr]] }), REQ), /already exists and was not created by wts db setup/);
   }
   assert.throws(() => mySetupPlan(state({ accounts: [["localhost", marked()], ["%", marked()]] }), REQ), /wts_app@localhost exists and setup does not manage it/);
+  // Review M17: the advice for the default user names a new one in the admin variable, never "remove it" (that leads back here).
+  const advice = "To go on, set DEV_ADMIN to a connection string for a user that does not exist yet (same server, its user and a password; setup creates it) and run setup again";
+  for (const accounts of [[["%", ""]], [["localhost", marked()], ["%", marked()]]] as [string, string][][]) {
+    assert.throws(() => mySetupPlan(state({ accounts }), { ...REQ, adminEnv: "DEV_ADMIN", defaultRole: "wts_app" }), (e: Error) => e.message.includes(advice) && !/remove/.test(e.message));
+  }
+  assert.throws(() => mySetupPlan(state({ accounts: [["%", ""]] }), { ...REQ, adminEnv: "DEV_ADMIN", defaultRole: "wts_other" }), /, or remove DEV_ADMIN so setup creates wts_other;/);
 });
 
 test("setup G8.4: a marked user with more rights on the source, a global right or a role is refused, never revoked", () => {

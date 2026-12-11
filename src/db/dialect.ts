@@ -88,6 +88,10 @@ export interface SetupRequest {
   fromEnv: string;
   /** The resource's `name` template (mysql grants the copies by its fixed prefix). */
   nameTemplate: string;
+  /** The admin variable's name, for the advice after a refused role (review M17). */
+  adminEnv?: string;
+  /** The role setup makes when the admin variable is not set (`wts_<source>`). */
+  defaultRole?: string;
 }
 
 /** What setup read as the superuser; only the dialect that made it reads its fields. */

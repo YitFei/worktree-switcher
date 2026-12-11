@@ -14,6 +14,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import { applyDbSetup, NO_DATABASE, planDbSetup, promptLine, setupSqlText, superuserFrom, promptSources, type PromptIO, type SetupLine } from "../src/commands/db.js";
 import { dockerSources } from "../src/db/docker.js";
 import { envSources } from "../src/db/env-ref.js";
+import { otherRoleAdvice } from "../src/db/guards.js";
 import { pgPrintSql, pgSetupPlan, pgSetupState, roleMarker, setupSql, sql } from "../src/db/postgres.js";
 import { tools, type ToolCall, type ToolRunner } from "../src/db/run-tool.js";
 import { scramMatches, scramVerifier } from "../src/db/scram.js";
@@ -32,7 +33,7 @@ let realSave: typeof envSources.saveUserEnv;
 let realCli: typeof dockerSources.cli;
 
 /** The server's state, as the fake answers the setup queries. */
-let server: { role: string | null; probe: string; super: boolean; version: string; rowSecurity: number; trust: string };
+let server: { role: string | null; probe: string; super: boolean; version: string; rowSecurity: number; trust: string; roleName: string; others: Map<string, string> };
 
 beforeEach(() => {
   saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
@@ -46,7 +47,8 @@ beforeEach(() => {
   envSources.saveUserEnv = (n, v) => void userEnv.set(n, v);
   realCli = dockerSources.cli;
   dockerSources.cli = (args) => assert.fail(`no docker call expected: ${args.join(" ")}`);
-  server = { role: null, probe: "wts_app|wts_app|false|false|false|app|160004", super: true, version: "160004", rowSecurity: 0, trust: "" };
+  // `role` is the row of `roleName` (wts_app until setup creates another); `others` are rows of other existing roles.
+  server = { role: null, probe: "wts_app|wts_app|false|false|false|app|160004", super: true, version: "160004", rowSecurity: 0, trust: "", roleName: "wts_app", others: new Map() };
   calls = [];
   realTools = { ...tools };
   tools.run = async (call) => {
@@ -56,17 +58,22 @@ beforeEach(() => {
     const user = call.argv[call.argv.indexOf("-U") + 1];
     if (s === setupSql.rights()) return `${user}|${user}|${server.super}|${server.version}\n`;
     if (s.startsWith("SELECT pg_catalog.pg_get_userbyid(d.datdba)")) return `app|${server.rowSecurity}|false|true|true\n`;
-    if (s.startsWith("SELECT a.rolsuper")) return server.role === null ? "" : `${server.role}\n`;
+    if (s.startsWith("SELECT a.rolsuper")) {
+      const asked = /WHERE a\.rolname = E'([^']+)'/.exec(s)![1];
+      const row = asked === server.roleName ? server.role : (server.others.get(asked) ?? null);
+      return row === null ? "" : `${row}\n`;
+    }
     if (s === setupSql.trust()) return `${server.trust}\n`;
-    if (s.startsWith("SELECT session_user || '|' || current_user || '|' || r.rolsuper")) return `${server.probe}\n`;
-    const create = /^BEGIN;\nCREATE ROLE "wts_app" .* PASSWORD E'(SCRAM-SHA-256\$[^']+)';\nCOMMENT ON ROLE "wts_app" IS E'([^']+)';\nCOMMIT;$/.exec(s);
+    if (s.startsWith("SELECT session_user || '|' || current_user || '|' || r.rolsuper")) return `${server.probe.replaceAll("wts_app", user)}\n`;
+    const create = /^BEGIN;\nCREATE ROLE "([a-z0-9_]+)" .* PASSWORD E'(SCRAM-SHA-256\$[^']+)';\nCOMMENT ON ROLE "\1" IS E'([^']+)';\nCOMMIT;$/.exec(s);
     if (create) {
-      server.role = `false|true|true|false|false|true|false|false|true|false|${create[1]}|${create[2]}`;
+      server.roleName = create[1];
+      server.role = `false|true|true|false|false|true|false|false|true|false|${create[2]}|${create[3]}`;
       return "";
     }
-    const pw = /^ALTER ROLE "wts_app" PASSWORD E'([^']+)';$/.exec(s);
-    if (pw && server.role) server.role = server.role.replace(/\|[^|]*$/, `|${pw[1]}`);
-    if (s === 'GRANT pg_read_all_data TO "wts_app";' && server.role) server.role = server.role.replace(/^((?:[^|]*\|){6})false\|false/, "$1true|true");
+    const pw = /^ALTER ROLE "([a-z0-9_]+)" PASSWORD E'([^']+)';$/.exec(s);
+    if (pw && pw[1] === server.roleName && server.role) server.role = server.role.replace(/\|[^|]*$/, `|${pw[2]}`);
+    if (s === `GRANT pg_read_all_data TO "${server.roleName}";` && server.role) server.role = server.role.replace(/^((?:[^|]*\|){6})false\|false/, "$1true|true");
     return "";
   };
   tools.pipe = async () => assert.fail("no snapshot in setup");
@@ -287,10 +294,35 @@ test("G8 rule 5: a probe answer 'can drop' fails setup after the role step", asy
   assert.ok(!r.lines.some((l) => l.text.startsWith("check as")));
 });
 
+/** Review M17: the advice after a refused role, when it is the default one (wts_app). */
+const NEW_ROLE = "set WTS_T_ADMIN to a connection string for a role that does not exist yet (same server, its user and a password; setup creates it) and run setup again";
+
+test("M17: a refused default-name role gets advice that works: a new role in the admin variable is created; removing the variable is not offered", async () => {
+  const dir = repo({ resources: { db: DB }, services: SERVICES });
+  server.roleName = "none_yet";
+  server.others.set("wts_app", "false|false|false|false|false|true|false|false|true|false||made by a person");
+  const refused = await setupRun(dir);
+  assert.match(refused.error?.message ?? "", /role wts_app already exists and was not created by wts db setup/);
+  assert.ok(!/remove/.test(refused.error!.message), "removing the variable would lead back to wts_app");
+  assert.ok(refused.error!.message.includes(NEW_ROLE), refused.error!.message);
+  // What the advice says to do: the admin variable names a new role. Setup creates it, checks as it, and leaves wts_app alone.
+  process.env.WTS_T_ADMIN = "postgresql://wts_app_m17:New-Pa55_m17@localhost:5432/app";
+  calls = [];
+  const after = await setupRun(dir);
+  assert.equal(after.error, undefined, after.error?.message);
+  assert.ok(after.lines.some((l) => l.status === "created" && l.text.startsWith("created role wts_app_m17")), JSON.stringify(after.lines));
+  assert.ok(after.lines.some((l) => l.text === "check as wts_app_m17: cannot drop or alter app: ok"));
+  assert.ok(calls.every((c) => !(c.stdin ?? "").includes('"wts_app"')), "no statement names wts_app");
+  assert.equal(server.others.get("wts_app"), "false|false|false|false|false|true|false|false|true|false||made by a person");
+  // The other way round: a refused role named in the variable may also fall back to the default.
+  assert.equal(otherRoleAdvice({ role: "app_ro", source: "app", adminEnv: "WTS_T_ADMIN", defaultRole: "wts_app" }, "role"), `${NEW_ROLE}, or remove WTS_T_ADMIN so setup creates wts_app`);
+  assert.equal(otherRoleAdvice({ role: "wts_app", source: "app", adminEnv: "WTS_T_ADMIN", defaultRole: "wts_app" }, "role"), NEW_ROLE);
+});
+
 test("B9 (decision 7n): an existing role without the wts role marker is refused before any statement, naming it, whatever its rights", async () => {
   const dir = repo({ resources: { db: DB }, services: SERVICES });
-  const refusal = (role: string) =>
-    `wts db setup: role ${role} already exists and was not created by wts db setup (it has no wts role marker), so setup does not change it. Name a role that does not exist yet in the admin variable, or remove the variable so setup creates wts_app; a person checks ${role} and drops or renames it if it is a leftover`;
+  const refusal = (role: string, advice = NEW_ROLE) =>
+    `wts db setup: role ${role} already exists and was not created by wts db setup (it has no wts role marker), so setup does not change it. To go on, ${advice}; a person checks ${role} and drops or renames it if it is a leftover`;
   // A role wts did not create (in the review's proof it owned another database): not a superuser,
   // not the source's owner, so G8.4 alone let setup take it over. No comment, another comment, or
   // the marker of another role name: each refused.
@@ -305,10 +337,11 @@ test("B9 (decision 7n): an existing role without the wts role marker is refused 
     assert.equal(userEnv.size, 0);
   }
   // The admin variable naming an existing role (the agent chose its password): refused by name.
+  server.others.set("app_ro", server.role!);
   process.env.WTS_T_ADMIN = "postgresql://app_ro:agent-chosen-pw@localhost:5432/app";
   calls = [];
   const named = await setupRun(dir);
-  assert.equal(named.error?.message, refusal("app_ro"));
+  assert.equal(named.error?.message, refusal("app_ro", `${NEW_ROLE}, or remove WTS_T_ADMIN so setup creates wts_app`));
   assert.ok(calls.every((c) => !/^(BEGIN|CREATE|ALTER|GRANT|COMMENT)/.test(c.stdin ?? "")));
   // Unit: the builder refuses it too, before any step.
   const base = { type: "postgres" as const, version: 160004, owner: "app", rowSecurity: false, fromSuper: false, fromMember: false, publicConnect: true, trust: "" };
@@ -326,7 +359,7 @@ test("G8 rule 4: an existing superuser role, or a member of the source owner's r
     server.role = row;
     calls = [];
     const r = await setupRun(dir);
-    assert.equal(r.error?.message, `wts db setup: role wts_app ${why}; setup never adopts such a role and never revokes anything. Use another role: remove the admin variable (setup then makes wts_app) or name another user in it`);
+    assert.equal(r.error?.message, `wts db setup: role wts_app ${why}; setup never adopts such a role and never revokes anything. Use another role: ${NEW_ROLE}`);
     assert.ok(calls.every((c) => !/^(CREATE|ALTER|GRANT)/.test(c.stdin ?? "")), "no statement ran");
     assert.equal(userEnv.size, 0, "nothing saved");
   }

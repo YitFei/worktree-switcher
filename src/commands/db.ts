@@ -90,7 +90,7 @@ function planOne(name: string, res: DatabaseResourceConfig, opts: DbSetupOptions
     adminUrl = adminSet;
   } else {
     if (!opts.saveEnv) throw fail(`${where}: ${adminName} is not set; with --no-save-env it must be set before \`wts db setup\` (the restricted role's connection string: its user and password)`, 2);
-    role = `wts_${from.database}`;
+    role = defaultRole(from.database);
     // base64url: no character a URI or a Key=Value string would need to quote.
     password = crypto.randomBytes(32).toString("base64url");
     secrets.push(password);
@@ -275,8 +275,11 @@ export function superuserFrom(superuserEnv: string | undefined): (p: SetupPlan) 
   };
 }
 
+/** The role setup makes when the admin variable is not set. */
+const defaultRole = (source: string) => `wts_${source}`;
+
 function request(p: SetupPlan): SetupRequest {
-  return { role: p.role, password: p.password, source: p.from.database, fromUser: p.from.user, fromEnv: envName(p.res.from), nameTemplate: p.res.name };
+  return { role: p.role, password: p.password, source: p.from.database, fromUser: p.from.user, fromEnv: envName(p.res.from), nameTemplate: p.res.name, adminEnv: envName(p.res.admin), defaultRole: defaultRole(p.from.database) };
 }
 
 function parse(d: Dialect, url: string, what: string, secrets: string[]): ConnInfo {

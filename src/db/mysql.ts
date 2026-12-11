@@ -26,7 +26,7 @@ import { Transform } from "node:stream";
 import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
 import type { Conn, ConnInfo, Dialect, ProbeOptions, SetupRequest, SetupState, SetupStep } from "./dialect.js";
-import { roleMarker } from "./guards.js";
+import { otherRoleAdvice, roleMarker } from "./guards.js";
 import { tools, type ToolCall } from "./run-tool.js";
 
 /** Seconds for one mysql call (catalog reads, CREATE, DROP). */
@@ -639,11 +639,11 @@ export function mySetupPlan(s: MySetupState, req: SetupRequest): SetupStep[] {
   }
   // Decision 7n: only the '%' account setup created (its COMMENT is exactly the marker) is changed.
   const other = s.accounts.find((a) => a.host !== "%");
-  if (other) throw new WtsError(`wts db setup: user ${role}@${other.host} exists and setup does not manage it; name a user that does not exist yet in the admin variable`, 2); // guard:G8.7n
-  if (s.accounts[0].comment !== roleMarker(role)) throw new WtsError(`wts db setup: user ${role} already exists and was not created by wts db setup (it has no wts user marker), so setup does not change it. Name a user that does not exist yet in the admin variable; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
+  if (other) throw new WtsError(`wts db setup: user ${role}@${other.host} exists and setup does not manage it. To go on, ${otherRoleAdvice(req, "user")}`, 2); // guard:G8.7n
+  if (s.accounts[0].comment !== roleMarker(role)) throw new WtsError(`wts db setup: user ${role} already exists and was not created by wts db setup (it has no wts user marker), so setup does not change it. To go on, ${otherRoleAdvice(req, "user")}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
   // G8 rule 4: a marked user that could drop or change the source is reported, never revoked.
   const why = grantsVerdict(s.grants, s.roles, grantee, role, source);
-  if (why) throw new WtsError(`wts db setup: ${why}; setup never adopts such a user and never revokes anything. Use another user: name one that does not exist yet in the admin variable`, 2); // guard:G8.4
+  if (why) throw new WtsError(`wts db setup: ${why}; setup never adopts such a user and never revokes anything. Use another user: ${otherRoleAdvice(req, "user")}`, 2); // guard:G8.4
   steps.push(s.loginOk ? { status: "unchanged", text: `unchanged user ${role} (password, not locked)` } : { status: "aligned", text: `aligned the password of ${role} (and unlocked it)`, sql: setupSql.alignPassword(role, req.password) });
   grants(false);
   return steps;

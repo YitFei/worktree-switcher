@@ -4,7 +4,7 @@
 import path from "node:path";
 import { samePath } from "../owner.js";
 import { isDatabaseName } from "./conn-string.js";
-import type { ConnInfo, Dialect } from "./dialect.js";
+import type { ConnInfo, Dialect, SetupRequest } from "./dialect.js";
 import { dockerEndpoint, dockerSources, isLocalDockerEndpoint } from "./docker.js";
 
 /** `{worktree}` in a database name: the folder name, lower case, anything outside a-z 0-9 _ becomes _. */
@@ -106,6 +106,19 @@ const MARKER_PREFIX = "wts-owner:v1:";
  * The marker `wts db setup` writes on a role or user it creates (decision 7n; postgres: the role's
  * comment, mysql: the user's COMMENT attribute); only one carrying exactly this is ever updated.
  */
+/**
+ * Review M17: the way past a refused role (postgres), user (mysql) or login (mssql). A new name in
+ * the admin variable always works: setup creates that role with the password given there. Removing
+ * the variable is offered only when the refused one is not the default `wts_<source>`, since
+ * without the variable setup would make that same role and meet the same refusal.
+ */
+export function otherRoleAdvice(req: Pick<SetupRequest, "role" | "source" | "adminEnv" | "defaultRole">, kind: "role" | "user" | "login"): string {
+  const admin = req.adminEnv ?? "the admin variable";
+  const fallback = req.defaultRole ?? `wts_${req.source}`;
+  const rename = `set ${admin} to a connection string for a ${kind} that does not exist yet (same server, its user and a password; setup creates it) and run setup again`;
+  return req.role === fallback ? rename : `${rename}, or remove ${admin} so setup creates ${fallback}`;
+}
+
 export function roleMarker(role: string): string {
   return `wts-role:v1:${JSON.stringify({ role, by: "wts db setup" })}`;
 }

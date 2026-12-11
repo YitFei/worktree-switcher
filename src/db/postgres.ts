@@ -6,7 +6,7 @@ import { WtsError } from "../errors.js";
 import { isDatabaseName, parseConnString, replaceDatabase } from "./conn-string.js";
 import type { Conn, ConnInfo, Dialect, ProbeOptions, SetupRequest, SetupStep } from "./dialect.js";
 import { tools, type ToolCall } from "./run-tool.js";
-import { roleMarker } from "./guards.js";
+import { otherRoleAdvice, roleMarker } from "./guards.js";
 import { scramMatches, scramVerifier } from "./scram.js";
 
 /** Seconds for one psql statement (catalog reads, CREATE, COMMENT, DROP). */
@@ -372,8 +372,8 @@ export function pgSetupPlan(s: PgSetupState, req: SetupRequest, verifier: (pw: s
   // Decision 7n (13e review B9): only a role setup created is ever changed. The admin variable comes
   // from an environment an agent may write, so it could name any existing role; without the marker
   // that role is refused before any statement runs, whatever its rights.
-  if (r.comment !== roleMarker(role)) throw new WtsError(`wts db setup: role ${role} already exists and was not created by wts db setup (it has no wts role marker), so setup does not change it. Name a role that does not exist yet in the admin variable, or remove the variable so setup creates wts_${source}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
-  const refuse = (why: string) => new WtsError(`wts db setup: role ${role} ${why}; setup never adopts such a role and never revokes anything. Use another role: remove the admin variable (setup then makes wts_${source}) or name another user in it`, 2);
+  if (r.comment !== roleMarker(role)) throw new WtsError(`wts db setup: role ${role} already exists and was not created by wts db setup (it has no wts role marker), so setup does not change it. To go on, ${otherRoleAdvice(req, "role")}; a person checks ${role} and drops or renames it if it is a leftover`, 2); // guard:G8.7n
+  const refuse = (why: string) => new WtsError(`wts db setup: role ${role} ${why}; setup never adopts such a role and never revokes anything. Use another role: ${otherRoleAdvice(req, "role")}`, 2);
   if (r.super) throw refuse("is a superuser"); // guard:G8.4
   if (r.ownerMember) throw refuse(`owns ${source} or is a member of ${s.owner}, which owns it`); // guard:G8.4
   if (r.createrole && s.version < 160000) throw refuse(`has CREATEROLE, and before postgres 16 that lets it join ${s.owner}, which owns ${source}`); // guard:G8.4
