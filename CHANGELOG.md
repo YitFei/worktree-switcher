@@ -6,6 +6,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
 ### Fixed
 - `wts prune --yes` / `wts remove` under `guard: "server"`: when a copy's source database no longer
   exists, the drop is no longer stuck on "source database ... not found". The G1 probe at drop still
@@ -155,7 +157,8 @@ The first public release. Windows only, Node 22+.
   `--dry-run`, `--no-mcp`, `--no-hook`) and prints the Codex snippet.
 - A demo in `examples/demo`: a Node.js frontend and a Node.js backend, with no dependencies.
 
-[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/YitFei/worktree-switcher/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/YitFei/worktree-switcher/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/YitFei/worktree-switcher/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/YitFei/worktree-switcher/compare/v0.1.1...v0.1.2
