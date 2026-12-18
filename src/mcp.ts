@@ -236,7 +236,7 @@ export function createServer(cwd = process.cwd()): McpServer {
         guard: z.enum(["server", "wts"]).optional(),
         timeoutSec: z.number().optional(),
         service: z.string().optional().describe("Service that gets the database's values in its env"),
-        env: z.array(z.string()).optional().describe('Env entries for that service: "VAR" (the url) or "VAR=key" (name, host, port, user, url)'),
+        env: z.array(z.string()).optional().describe('Env entries for that service: "VAR" (the url) or "VAR=key" (name, host, port, user, url, dotnet)'),
       },
     },
     async ({ path, mode, write, overwrite, ...fields }) => {

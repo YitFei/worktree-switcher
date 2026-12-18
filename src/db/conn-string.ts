@@ -122,7 +122,6 @@ export function replaceCredentials(type: DbType, conn: string, user: string, pas
     const rest = at < 0 ? text.slice(scheme.length) : text.slice(at + 1);
     return `${scheme}${encodeURIComponent(user)}:${encodeURIComponent(password)}@${rest}`;
   }
-  const quote = (v: string) => (/^[^;"'\s=]+$/.test(v) ? v : `"${v.replace(/"/g, '""')}"`);
   const want: [string[], string, string][] = [
     [USER_KEYS, type === "postgres" ? "Username" : "User ID", user],
     [PASSWORD_KEYS, "Password", password],
@@ -134,6 +133,29 @@ export function replaceCredentials(type: DbType, conn: string, user: string, pas
     else parts[i] = `${parts[i].slice(0, parts[i].indexOf("=") + 1)}${quote(value)}`;
   }
   return parts.join(";");
+}
+
+/** A Key=Value value, quoted (with " doubled) unless it is plain: ; " ' = and spaces cannot break a field. */
+function quote(v: string): string {
+  return /^[^;"'\s=]+$/.test(v) ? v : `"${v.replace(/"/g, '""')}"`;
+}
+
+/** The key names each type's .NET provider reads: Npgsql, SqlClient (mssql), MySqlConnector. */
+const DOTNET_KEYS: Record<DbType, { host: (host: string, port: number) => [string, string][]; user: string; password: string }> = {
+  postgres: { host: (h, p) => [["Host", h], ["Port", String(p)]], user: "Username", password: "Password" },
+  mssql: { host: (h, p) => [["Server", `${h},${p}`]], user: "User Id", password: "Password" },
+  mysql: { host: (h, p) => [["Server", h], ["Port", String(p)]], user: "Uid", password: "Pwd" },
+};
+
+/**
+ * The .NET Key=Value connection string ({db.dotnet}) of one database: what Npgsql, SqlClient and
+ * MySqlConnector read (a URI they cannot). Holds the password, so it is a secret like {db.url}.
+ */
+export function dotnetConnString(type: DbType, c: { host: string; port: number; database: string; user: string; password?: string }): string {
+  const k = DOTNET_KEYS[type];
+  const pairs: [string, string][] = [...k.host(c.host, c.port), ["Database", c.database], [k.user, c.user]];
+  if (c.password !== undefined) pairs.push([k.password, c.password]);
+  return pairs.map(([key, v]) => `${key}=${quote(v)}`).join(";");
 }
 
 /** The ;-separated pairs of a Key=Value string, quoted values kept whole. */

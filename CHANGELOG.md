@@ -6,6 +6,15 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - unreleased
+
+### Added
+- `{db.dotnet}`: a database resource's value in the Key=Value form .NET reads (Npgsql, SqlClient,
+  MySqlConnector), next to `{db.url}`, e.g. `"ConnectionStrings__License": "{db.dotnet}"` gives
+  `Host=...;Port=...;Database=...;Username=...;Password=...` (SQL Server `Server=host,port;...;User Id=...`,
+  MySQL `Uid=...;Pwd=...`). A password with `;`, quotes, `=` or spaces is quoted. Computed when used,
+  never stored. A .NET service no longer needs app code to turn the `postgresql://` URI into key=value.
+
 ## [0.2.1] - 2026-12-11
 
 ### Fixed

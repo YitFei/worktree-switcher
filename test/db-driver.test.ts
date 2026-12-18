@@ -215,10 +215,10 @@ test("create: write-ahead creating record before the server is changed, then rea
   assert.equal(saved.phase, "ready");
   assert.equal(saved.kind, "database");
   assert.deepEqual(saved.db, { type: "postgres", host: "localhost", port: 5432, database: "app_feat_login", source: "app", fromEnv: "WTS_T_FROM", adminEnv: "WTS_T_ADMIN" });
-  assert.deepEqual(r.value?.db, { name: "app_feat_login", host: "localhost", port: "5432", user: "wts_app", url: url("wts_app", PW_ADMIN, "localhost", 5432, "app_feat_login") });
+  assert.deepEqual(r.value?.db, { name: "app_feat_login", host: "localhost", port: "5432", user: "wts_app", url: url("wts_app", PW_ADMIN, "localhost", 5432, "app_feat_login"), dotnet: `Host=localhost;Port=5432;Database=app_feat_login;Username=wts_app;Password=${PW_ADMIN}` });
   const file = fs.readFileSync(path.join(store.dir, "resources.json"), "utf8");
   assert.ok(!file.includes(PW_ADMIN) && !file.includes(PW_FROM) && !file.includes("fake://"), file);
-  assert.ok(r.err.includes("created db (values: name, host, port, user, url)"), r.err.join("\n"));
+  assert.ok(r.err.includes("created db (values: name, host, port, user, url, dotnet)"), r.err.join("\n"));
   assert.match(server.dbs.get("app_feat_login")!.marker!, new RegExp(`^wts-owner:v1:\\{"wts":"${store.id()}"`));
 });
 

@@ -74,14 +74,14 @@ test("section 8 load-time errors, word for word", () => {
     [text({ ...DB, guard: "none" }), 'wts.json: resources.db.guard must be "server" or "wts"'],
     [
       text(DB, { api: { port: 47921, cmd: "node api.cjs", env: { DATABASE_URL: "{db.urll}" } } }),
-      'wts.json: services.api.env.DATABASE_URL: unknown token {db.urll}: resource "db" provides name, host, port, user, url',
+      'wts.json: services.api.env.DATABASE_URL: unknown token {db.urll}: resource "db" provides name, host, port, user, url, dotnet',
     ],
   ];
   for (const [json, message] of cases) refuses(json, message);
 });
 
 test("every value a database resource provides is accepted in a service's env", () => {
-  const env = { A: "{db.name}", B: "{db.host}", C: "{db.port}", D: "{db.user}", E: "{db.url}" };
+  const env = { A: "{db.name}", B: "{db.host}", C: "{db.port}", D: "{db.user}", E: "{db.url}", F: "{db.dotnet}" };
   assert.deepEqual(parseConfig(text(DB, { api: { port: 47921, cmd: "x", env } }), "wts.json").services.api.env, env);
 });
 
