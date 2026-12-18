@@ -23,6 +23,7 @@ import { proposeInit, writeInit } from "./init.js";
 import { dbOptions } from "./db/add.js";
 import { DB_TYPES } from "./config.js";
 import { allEnv, worktreeVars } from "./commands/env.js";
+import { maskedEnv } from "./env.js";
 
 export const INSTRUCTIONS = `wts manages the dev servers of repos that have a wts.json: the ports are fixed and only one
 worktree of a repo runs them at a time. In such a repo:
@@ -202,7 +203,7 @@ export function createServer(cwd = process.cwd()): McpServer {
     ({ path }) =>
       run(where(path), async (ctx) => {
         const vars = await worktreeVars(ctx);
-        const env = allEnv(ctx, vars);
+        const env = Object.fromEntries(Object.entries(allEnv(ctx, vars)).map(([s, e]) => [s, maskedEnv(e)]));
         const envLines = (s: string) => Object.entries(env[s] ?? {}).map(([k, v]) => `    ${k}=${v}`);
         if (ctx.config.mode !== "proxy") {
           console.log("run mode: wts starts the servers itself on the fixed ports, with their env; call wts_switch, do not start them yourself.");
@@ -236,7 +237,7 @@ export function createServer(cwd = process.cwd()): McpServer {
         guard: z.enum(["server", "wts"]).optional(),
         timeoutSec: z.number().optional(),
         service: z.string().optional().describe("Service that gets the database's values in its env"),
-        env: z.array(z.string()).optional().describe('Env entries for that service: "VAR" (the url) or "VAR=key" (name, host, port, user, url)'),
+        env: z.array(z.string()).optional().describe('Env entries for that service: "VAR" (the url) or "VAR=key" (name, host, port, user, url, dotnet)'),
       },
     },
     async ({ path, mode, write, overwrite, ...fields }) => {

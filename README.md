@@ -435,9 +435,19 @@ mode by itself and says so (`--docker none` forces host mode). The file it write
 | `guard` | `server` or `wts`; see [Hardening](#hardening) | `server` |
 | `timeoutSec` | one snapshot | 900 |
 
-Env templates may use `{db.name}`, `{db.host}`, `{db.port}`, `{db.user}` and `{db.url}` (the same five
-for every type). `{db.url}` is the admin string in its own format with only the database
-replaced; it is computed when used and never stored. More flags: `--resource KEY` (default `db`),
+Env templates may use `{db.name}`, `{db.host}`, `{db.port}`, `{db.user}`, `{db.url}` and `{db.dotnet}`
+(the same six for every type). `{db.url}` is the admin string in its own format with only the database
+replaced. `{db.dotnet}` is the same database as the Key=Value string .NET reads, because Npgsql,
+SqlClient and MySqlConnector do not read a `postgresql://` URI (they fail with "Format of the
+initialization string does not conform to specification"): PostgreSQL
+`Host=h;Port=p;Database=d;Username=u;Password=pw`, SQL Server `Server=h,p;Database=d;User Id=u;Password=pw`,
+MySQL `Server=h;Port=p;Database=d;Uid=u;Pwd=pw`. A value with `;`, a quote, `=` or a space is wrapped in
+`"` (a `"` inside is doubled), so any password works. Use it for a .NET service, for example
+`"env": { "ConnectionStrings__License": "{db.dotnet}" }`; for SQL Server add `TrustServerCertificate=true`
+in the template (`"{db.dotnet};TrustServerCertificate=true"`) when the server's certificate is self-signed.
+Both are computed when used and never stored, and both carry the password: `wts env`, `wts port` and
+the `wts_port` tool print them with the password shown as `***`; `wts env <service> --dotenv` and
+`wts env <service> -- <command>` give the real value (for a file or a process), so do not paste those. More flags: `--resource KEY` (default `db`),
 `--name`, `--admin`, `--docker-port`, `--allow-host`, `--guard`, `--timeout`, `--overwrite`
 (replaces only that resource and env entry); `wts --help` lists them.
 

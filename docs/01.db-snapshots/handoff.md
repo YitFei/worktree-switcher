@@ -232,3 +232,11 @@ All in [README.md](README.md) sections 7 and 8: 7a-7e approved 2026-12-07, 7f-7l
 - The procedure's signer holds CONTROL SERVER, the smallest server right that implies TAKE OWNERSHIP of any database; the procedure itself is the boundary (refuses everything but the caller's own restored copy).
 - The procedure also refuses databases with database DDL triggers, and returns without change when the caller is already dbo.
 - The snapshot checks EXECUTE on the procedure before BACKUP, so a server without setup leaves no copy behind.
+
+## 2026-12-18: `{db.dotnet}` (0.3.0, unreleased)
+
+A sixth db value, the .NET Key=Value string (Npgsql / SqlClient / MySqlConnector), built in
+`src/db/conn-string.ts` (`dotnetConnString`) from the admin role's parsed user and password and the
+record's host, port and database. Decision: no `TrustServerCertificate` added for SQL Server (the
+template can append it); `wts env` (listing), `wts port` and the `wts_port` tool mask passwords (also of `{db.url}`); `--dotenv` and `-- <command>` keep the real value. Not
+done: npm publish (owner).

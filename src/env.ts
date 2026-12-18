@@ -3,6 +3,7 @@
 // Templates are checked when wts.json is loaded (an unknown token is an error, never passed
 // through as text) and rendered when a worktree's values are known: its ports (the fixed ones in
 // run mode, the assigned ones in proxy mode). Pure: no I/O here.
+import { redact } from "./db/redact.js";
 import path from "node:path";
 
 /** A piece of a parsed template: literal text or a `{token}`. */
@@ -135,6 +136,15 @@ export function renderEnv(env: Record<string, string> | undefined, vars: Vars): 
  * their single backslashes), single-quoted (literal, no escapes) when it has spaces, quotes, `#`
  * or `$`, and double-quoted with escapes only when it has a single quote or a line break.
  */
+/**
+ * `env` for a screen: the passwords of connection strings ({db.url}, {db.dotnet}) masked. Only for
+ * output a person or an agent reads; `--dotenv`, `wts env <service> -- <command>` and the servers wts
+ * starts get the real values.
+ */
+export function maskedEnv(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).map(([k, v]) => [k, redact(v)]));
+}
+
 export function toDotenv(env: Record<string, string>): string {
   return Object.entries(env)
     .map(([k, v]) => `${k}=${/^[^\s"'#$`]*$/.test(v) ? v : /['\r\n]/.test(v) ? JSON.stringify(v) : `'${v}'`}`)

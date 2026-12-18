@@ -13,6 +13,7 @@ import { DIALECTS, type Conn, type ConnInfo, type Dialect } from "./dialect.js";
 import { DockerMismatch, dockerTarget } from "./docker.js";
 import { envName, resolveEnvRef } from "./env-ref.js";
 import { formatMarker, hardRefusal, markerRefusal, renderDbName, serverRefusal } from "./guards.js";
+import { dotnetConnString } from "./conn-string.js";
 import { redact } from "./redact.js";
 
 export const databaseDriver: ResourceDriver = {
@@ -132,7 +133,15 @@ export const databaseDriver: ResourceDriver = {
     if ("refused" in admin) throw new WtsError(`resources.${name}: ${admin.refused}`);
     const url = resolveEnvRef(admin.ref);
     if (url === undefined) throw new WtsError(notSetMessage(envName(admin.ref)));
-    return { name: db.database, host: db.host, port: String(db.port), user: d.parse(url).user, url: d.withDatabase(url, db.database) };
+    const info = d.parse(url);
+    return {
+      name: db.database,
+      host: db.host,
+      port: String(db.port),
+      user: info.user,
+      url: d.withDatabase(url, db.database),
+      dotnet: dotnetConnString(db.type, { host: db.host, port: db.port, database: db.database, user: info.user, password: info.password }),
+    };
   },
 
   describe: () => `values: ${DB_VALUE_KEYS.join(", ")}`,

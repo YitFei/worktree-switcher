@@ -58,7 +58,7 @@ export type DbType = (typeof DB_TYPES)[number];
 export const DEFAULT_DOCKER_PORT: Record<DbType, number> = { postgres: 5432, mssql: 1433, mysql: 3306 };
 
 /** The values a database resource gives templates: {<resource>.name}, ... (the url is computed when rendered). */
-export const DB_VALUE_KEYS = ["name", "host", "port", "user", "url"] as const;
+export const DB_VALUE_KEYS = ["name", "host", "port", "user", "url", "dotnet"] as const;
 
 /** A database per worktree: a snapshot of the `from` database, made by wts with the database's own tools. */
 export interface DatabaseResourceConfig {

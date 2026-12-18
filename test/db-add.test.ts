@@ -213,7 +213,7 @@ test("each section 8 error comes out word for word", () => {
     [{ name: "a_{worktree}", dockerPort: "70000" }, "wts.json: resources.db.dockerPort must be an integer 1-65535"],
     [{ name: "a_{worktree}", allowHosts: [""] }, "wts.json: resources.db.allowHosts must be an array of host names"],
     [{ name: "a_{worktree}", guard: "none" }, 'wts.json: resources.db.guard must be "server" or "wts"'],
-    [{ name: "a_{worktree}", service: "api", env: ["DATABASE_URL=urll"] }, 'wts.json: services.api.env.DATABASE_URL: unknown token {db.urll}: resource "db" provides name, host, port, user, url'],
+    [{ name: "a_{worktree}", service: "api", env: ["DATABASE_URL=urll"] }, 'wts.json: services.api.env.DATABASE_URL: unknown token {db.urll}: resource "db" provides name, host, port, user, url, dotnet'],
   ];
   for (const [f, message] of cases) assert.throws(() => proposeInit(dir, { db: opts(f), facts: {} }), { message }, message);
   // "a resource with a type has no create, drop or dir" cannot come from the step: it never writes them.
