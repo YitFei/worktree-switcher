@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { planPorts } from "../discover.js";
-import { mergeEnv, renderEnv, shellJoin, toDotenv, type Vars } from "../env.js";
+import { maskedEnv, mergeEnv, renderEnv, shellJoin, toDotenv, type Vars } from "../env.js";
 import { WtsError } from "../errors.js";
 import type { CtxWithConfig } from "../context.js";
 import { ensureResources } from "./resources.js";
@@ -51,7 +51,7 @@ export async function envCommand(ctx: CtxWithConfig, service: string | undefined
   if (service) {
     const env = serviceEnv(ctx, service, vars);
     if (opts.run) return runWithEnv(service, env, opts.run, serviceDir(ctx, service));
-    const text = toDotenv(env);
+    const text = toDotenv(opts.dotenv ? env : maskedEnv(env));
     if (text) console.log(text);
     else if (!opts.dotenv) console.log(`(services.${service} has no env in wts.json)`);
     return;
@@ -64,7 +64,7 @@ export async function envCommand(ctx: CtxWithConfig, service: string | undefined
   }
   for (const [name, env] of withEnv) {
     console.log(`${name}:`);
-    for (const line of toDotenv(env).split("\n")) console.log(`  ${line}`);
+    for (const line of toDotenv(maskedEnv(env)).split("\n")) console.log(`  ${line}`);
   }
 }
 

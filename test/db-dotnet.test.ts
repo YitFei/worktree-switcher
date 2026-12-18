@@ -30,3 +30,15 @@ test("dotnet: a password with special characters stays one value and reads back 
   // Quoting rule of .NET connection strings: a value with ; is wrapped in " and a " is doubled.
   assert.equal(dotnetConnString("postgres", { ...base, password: 'a;"b' }), 'Host=localhost;Port=5432;Database=app_feat;Username=wts_app;Password="a;""b"');
 });
+
+test("maskedEnv: no password of {db.url} or {db.dotnet} is left in what a screen shows", async () => {
+  const { maskedEnv } = await import("../src/env.js");
+  for (const password of ["pw", 'a;"b', "it's", "x=y z"]) {
+    const dotnet = dotnetConnString("postgres", { ...base, password });
+    const masked = maskedEnv({ A: dotnet, B: `postgresql://wts_app:abc123@localhost:5432/app_feat`, C: "plain" });
+
+    assert.equal(masked.A, "Host=localhost;Port=5432;Database=app_feat;Username=wts_app;Password=***");
+    assert.equal(masked.B, "postgresql://wts_app:***@localhost:5432/app_feat");
+    assert.equal(masked.C, "plain");
+  }
+});

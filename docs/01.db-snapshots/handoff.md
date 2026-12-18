@@ -238,5 +238,5 @@ All in [README.md](README.md) sections 7 and 8: 7a-7e approved 2026-12-07, 7f-7l
 A sixth db value, the .NET Key=Value string (Npgsql / SqlClient / MySqlConnector), built in
 `src/db/conn-string.ts` (`dotnetConnString`) from the admin role's parsed user and password and the
 record's host, port and database. Decision: no `TrustServerCertificate` added for SQL Server (the
-template can append it); no masking in `wts env` (it already prints `{db.url}` the same way). Not
+template can append it); `wts env` (listing), `wts port` and the `wts_port` tool mask passwords (also of `{db.url}`); `--dotenv` and `-- <command>` keep the real value. Not
 done: npm publish (owner).

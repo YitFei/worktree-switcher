@@ -445,8 +445,9 @@ MySQL `Server=h;Port=p;Database=d;Uid=u;Pwd=pw`. A value with `;`, a quote, `=` 
 `"` (a `"` inside is doubled), so any password works. Use it for a .NET service, for example
 `"env": { "ConnectionStrings__License": "{db.dotnet}" }`; for SQL Server add `TrustServerCertificate=true`
 in the template (`"{db.dotnet};TrustServerCertificate=true"`) when the server's certificate is self-signed.
-Both are computed when used and never stored, and both carry the password: `wts env` prints them, so
-do not paste its output. More flags: `--resource KEY` (default `db`),
+Both are computed when used and never stored, and both carry the password: `wts env`, `wts port` and
+the `wts_port` tool print them with the password shown as `***`; `wts env <service> --dotenv` and
+`wts env <service> -- <command>` give the real value (for a file or a process), so do not paste those. More flags: `--resource KEY` (default `db`),
 `--name`, `--admin`, `--docker-port`, `--allow-host`, `--guard`, `--timeout`, `--overwrite`
 (replaces only that resource and env entry); `wts --help` lists them.
 

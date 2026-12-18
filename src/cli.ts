@@ -18,7 +18,7 @@ import { dbOptions } from "./db/add.js";
 import { applyDbSetup, planDbSetup, setupSqlText, superuserFrom } from "./commands/db.js";
 import { setup } from "./commands/setup.js";
 import { envCommand, serviceEnv, worktreeVars } from "./commands/env.js";
-import { toDotenv } from "./env.js";
+import { maskedEnv, toDotenv } from "./env.js";
 import { prune, removeWorktree } from "./commands/resources.js";
 import { VERSION } from "./version.js";
 import { splitArgv } from "./args.js";
@@ -186,7 +186,7 @@ async function main(all: string[]): Promise<void> {
         const vars = await worktreeVars(ctx);
         for (const [s, a] of Object.entries(assigned)) {
           console.log(`${s}: ${a.port}  ->  ${a.startHint}`);
-          const env = toDotenv(serviceEnv(ctx, s, vars));
+          const env = toDotenv(maskedEnv(serviceEnv(ctx, s, vars)));
           for (const line of env ? env.split("\n") : []) console.log(`    ${line}`);
         }
       }

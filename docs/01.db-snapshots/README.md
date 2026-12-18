@@ -52,7 +52,7 @@ creating db for feat-login: postgres snapshot app -> app_feat_login (docker dev-
   db| checks: localhost allowed; pg_dump 17.2 in dev-postgres; role wts_snap cannot drop app
   db| CREATE DATABASE app_feat_login; wts marker written
   db| pg_dump app | pg_restore app_feat_login (one transaction) 41 MB in 12.4 s
-created db (values: name, host, port, user, url)
+created db (values: name, host, port, user, url, dotnet)
 starting api :5000 ...
 ```
 
@@ -94,7 +94,7 @@ resources.db: database app_feat_login already exists and wts did not create it; 
 - **1c.** `wts db setup` (once per machine): takes a superuser connection for this run only, from an env var or a prompt, and never stores it.
 - **1d.** Creates or aligns the restricted role and its grants (G1), and saves that role's connection to the user env var named in `admin`. The value is never shown.
 - **1e.** Checks the tools (docker mode: inside the container, nothing on the host), then runs the G1 probe as the restricted role and reports. Running it twice changes nothing.
-- **1f.** Values for env templates: `{db.name}` `{db.host}` `{db.port}` `{db.user}` `{db.url}` (url computed when rendered, never stored).
+- **1f.** Values for env templates: `{db.name}` `{db.host}` `{db.port}` `{db.user}` `{db.url}` `{db.dotnet}` (url and dotnet computed when rendered, never stored).
 
 ### 2. Create: before the worktree's services first start
 
@@ -259,7 +259,7 @@ wts.json: resources.db.name: outside {worktree} only a-z, 0-9 and _ (database na
 wts.json: resources.db.dockerPort must be an integer 1-65535
 wts.json: resources.db.allowHosts must be an array of host names
 wts.json: resources.db.guard must be "server" or "wts"
-wts.json: services.api.env.DATABASE_URL: unknown token {db.urll}: resource "db" provides name, host, port, user, url
+wts.json: services.api.env.DATABASE_URL: unknown token {db.urll}: resource "db" provides name, host, port, user, url, dotnet
 ```
 
 The last error is new: typed resources have a known key list, so [env.ts:66-68](https://github.com/YitFei/worktree-switcher/blob/b116f9f/src/env.ts#L66-L68) can reject a misspelled key at load time instead of at render time ([env.ts:102-108](https://github.com/YitFei/worktree-switcher/blob/b116f9f/src/env.ts#L102-L108)).
