@@ -4,9 +4,7 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
-## [0.3.0] - unreleased
+## [0.3.0] - 2026-12-18
 
 ### Added
 - `{db.dotnet}`: a database resource's value in the Key=Value form .NET reads (Npgsql, SqlClient,
@@ -166,7 +164,8 @@ The first public release. Windows only, Node 22+.
   `--dry-run`, `--no-mcp`, `--no-hook`) and prints the Codex snippet.
 - A demo in `examples/demo`: a Node.js frontend and a Node.js backend, with no dependencies.
 
-[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/YitFei/worktree-switcher/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/YitFei/worktree-switcher/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/YitFei/worktree-switcher/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/YitFei/worktree-switcher/compare/v0.1.2...v0.1.3
