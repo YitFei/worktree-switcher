@@ -13,6 +13,15 @@ const DEV_SERVERS: RegExp[] = [
   /\bdotnet\s+run\b/i,
   /\bdotnet\s+watch\b(?!\s+(test|build)\b)/i,
 ];
+// One-shot runs through `wts env` that exit on their own (an app's migrate run) are not dev servers.
+// Deliberately narrow: only `wts env ... -- dotnet run ... --migrate`, judged per command segment, so
+// `wts env api -- dotnet run` (the server), `dotnet run --migrate` without wts env and
+// `... --migrate && dotnet run` stay blocked.
+const ONE_SHOT = /^\s*(?:npx\s+)?wts\s+env\s+[^\s;&|]+\s+--\s+dotnet\s+run\b.*\s--migrate(?=\s|$)/i;
+const SEGMENT_SPLIT = /&&|\|\||[;&|\n]/;
+function startsDevServer(cmd: string): boolean {
+  return cmd.split(SEGMENT_SPLIT).some((seg) => DEV_SERVERS.some((re) => re.test(seg)) && !ONE_SHOT.test(seg));
+}
 const FORCE = /\bwts\b[^;&|]*\s--force\b/i;
 
 /**
@@ -35,7 +44,7 @@ export function checkCommand(raw: string, mode: Mode = "run"): string | null {
   if (FORCE.test(cmd)) {
     return "agents may not override a wts lock (--force). The user locked the dev servers on purpose: tell them instead.";
   }
-  if (mode === "run" && DEV_SERVERS.some((re) => re.test(cmd))) {
+  if (mode === "run" && startsDevServer(cmd)) {
     return "this repo's dev servers are managed by wts (wts.json). Do not start them yourself: call the wts_switch MCP tool (or run `wts switch`) to run them from your worktree, and wts_status / wts_logs to inspect. If wts refuses, tell the user.";
   }
   return null;

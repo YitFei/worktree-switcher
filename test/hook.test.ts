@@ -40,6 +40,26 @@ test("builds, tests and normal wts use are allowed", () => {
   for (const cmd of allowed) assert.equal(checkCommand(cmd), null, `should allow: ${cmd}`);
 });
 
+test("a one-shot migrate run through wts env is allowed; servers stay blocked", () => {
+  const allowed = [
+    "wts env api -- dotnet run --project src/Api --migrate",
+    "wts env api -- dotnet run --project src/Api -- --migrate",
+    "cd backend && wts env api -- dotnet run --migrate",
+  ];
+  for (const cmd of allowed) assert.equal(checkCommand(cmd), null, `should allow: ${cmd}`);
+  const blocked = [
+    "wts env api -- dotnet run --project src/Api",
+    "wts env api -- dotnet watch run --migrate-later",
+    "wts env web -- npm run dev",
+    "wts env web -- vite --migrate",
+    "dotnet run --migrate",
+    "wts env api -- dotnet run --migrate && dotnet run",
+    "wts env api -- dotnet run --migrate; npm run dev",
+    "npm run dev && wts env api -- dotnet run --migrate",
+  ];
+  for (const cmd of blocked) assert.ok(checkCommand(cmd), `should block: ${cmd}`);
+});
+
 test("text that only mentions a dev server is not blocked", () => {
   const mentions = [
     `git commit -m "stop agents running npm run dev"`,

@@ -6,6 +6,13 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The `wts hook` no longer blocks a one-shot migrate run through `wts env`
+  (`wts env <service> -- dotnet run ... --migrate`); it exits on its own, so it is not a dev server.
+  Only that exact shape is let through, per command: `npm run dev`, `vite`, `dotnet run` / `dotnet watch`
+  for the server, `dotnet run --migrate` without `wts env`, and a migrate run chained with a server start
+  are still blocked.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
@@ -14,6 +21,12 @@ All notable changes are listed here. The format follows
   `Host=...;Port=...;Database=...;Username=...;Password=...` (SQL Server `Server=host,port;...;User Id=...`,
   MySQL `Uid=...;Pwd=...`). A password with `;`, quotes, `=` or spaces is quoted. Computed when used,
   never stored. A .NET service no longer needs app code to turn the `postgresql://` URI into key=value.
+
+### Changed
+- `wts env` (listing), `wts port` and the `wts_port` MCP tool mask passwords: a database password
+  in a listed value or connection string is shown as `***`, so it no longer lands in a terminal, a log or an
+  agent's context. `wts env <service> --dotenv` and `wts env <service> -- <command>` still give the real
+  values (for a file or a process).
 
 ## [0.2.1] - 2026-12-11
 

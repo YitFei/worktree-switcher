@@ -207,7 +207,7 @@ wts restart                                    # restart after a change that nee
 wts watch                                      # optional: the floating button, switch with a click
 ```
 
-Agents use `wts_switch` / `wts_restart` instead of `npm run dev`; the hook blocks the latter.
+Agents use `wts_switch` / `wts_restart` instead of `npm run dev`; the hook blocks the latter. A one-shot `wts env <service> -- dotnet run ... --migrate` is let through.
 
 *Proxy mode*: you run the servers, wts forwards the fixed ports.
 
