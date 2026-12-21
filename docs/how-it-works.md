@@ -318,7 +318,9 @@ stdin. `decide()` works like this:
    command is not matched.
 4. Always block `wts … --force`. In run mode, also block dev-server commands
    (`npm|pnpm|yarn|bun (run) dev|start|serve`, `vite`, `next dev`, `dotnet run`,
-   `dotnet watch`).
+   `dotnet watch`). Exception: a command segment that is exactly `wts env <service> -- <command>`
+   with `<command>` listed in that service's `oneShot` array in wts.json (an app's migrate run) is
+   allowed; the default is none, and a chained or extended command is still blocked.
 5. To block, exit with code 2 and a message on stderr that points to the MCP tools. Claude Code
    shows that message to the agent.
 

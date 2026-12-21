@@ -28,6 +28,11 @@ export interface ServiceConfig {
   targets?: PortRange;
   /** Environment variables for the service; values are templates (see env.ts). */
   env?: Record<string, string>;
+  /**
+   * Run mode: commands that exit on their own (e.g. an app's migrate run), written exactly as they
+   * follow `wts env <service> --`. The agent hook lets these through; default none.
+   */
+  oneShot?: string[];
 }
 
 /**
@@ -133,7 +138,7 @@ export function parseConfig(text: string, source: string): Config {
   for (const [name, svc] of Object.entries(obj.services as Record<string, unknown>)) {
     if (!isObject(svc)) fail(`services.${name} must be an object`);
     if (name === "self" || name === "worktree") fail(`services.${name}: "${name}" is reserved for templates; rename the service`);
-    const { dir = ".", port, cmd = "", targets, env } = svc as Record<string, unknown>;
+    const { dir = ".", port, cmd = "", targets, env, oneShot } = svc as Record<string, unknown>;
     if (typeof dir !== "string") fail(`services.${name}.dir must be a string`);
     if (!isPort(port)) fail(`services.${name}.port must be an integer 1-65535`);
     if (ports.has(port as number)) fail(`port ${port} is used by more than one service`);
@@ -152,7 +157,17 @@ export function parseConfig(text: string, source: string): Config {
       ranges.push([name, range]);
     }
     const envMap = env === undefined ? undefined : parseEnvMap(env) ?? fail(`services.${name}.env must be an object of NAME: "value" strings`);
-    services[name] = { dir: dir as string, port: port as number, cmd: cmd as string, ...(range ? { targets: range } : {}), ...(envMap ? { env: envMap } : {}) };
+    if (oneShot !== undefined && (!Array.isArray(oneShot) || oneShot.some((o) => typeof o !== "string" || o.trim() === ""))) {
+      fail(`services.${name}.oneShot must be an array of non-empty command strings`);
+    }
+    services[name] = {
+      dir: dir as string,
+      port: port as number,
+      cmd: cmd as string,
+      ...(range ? { targets: range } : {}),
+      ...(envMap ? { env: envMap } : {}),
+      ...(oneShot ? { oneShot: oneShot as string[] } : {}),
+    };
   }
   const resources: Record<string, ResourceConfig> = {};
   if (obj.resources !== undefined && !isObject(obj.resources)) fail("resources must be an object");

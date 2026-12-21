@@ -60,6 +60,9 @@ test("wts.json env: parsed, checked at load time", () => {
   );
   assert.deepEqual(c.services.web.env, { API_URL: "http://localhost:{api.port}", PORT: "{self.port}" });
   assert.equal(c.services.api.env, undefined);
+  assert.equal(c.services.api.oneShot, undefined); // default: none allowed
+  const o = parseConfig(JSON.stringify({ services: { api: { port: 1, cmd: "x", oneShot: ["dotnet run --migrate"] } } }), "wts.json");
+  assert.deepEqual(o.services.api.oneShot, ["dotnet run --migrate"]);
 
   const bad: [object, RegExp][] = [
     [{ web: { port: 1, cmd: "x", env: { A: "{db.url}" } } }, /services\.web\.env\.A: unknown token \{db\.url\}: no service or resource "db"/],
@@ -68,6 +71,8 @@ test("wts.json env: parsed, checked at load time", () => {
     [{ web: { port: 1, cmd: "x", env: { "BAD-NAME": "x" } } }, /env must be an object/],
     [{ web: { port: 1, cmd: "x", env: ["A=1"] } }, /env must be an object/],
     [{ self: { port: 1, cmd: "x" } }, /reserved/],
+    [{ api: { port: 1, cmd: "x", oneShot: "dotnet run --migrate" } }, /services.api.oneShot must be an array/],
+    [{ api: { port: 1, cmd: "x", oneShot: [""] } }, /services.api.oneShot must be an array/],
   ];
   for (const [services, re] of bad) {
     assert.throws(() => parseConfig(JSON.stringify({ services }), "wts.json"), (e: unknown) => e instanceof WtsError && re.test(e.message), JSON.stringify(services));

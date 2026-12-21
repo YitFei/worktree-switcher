@@ -207,7 +207,7 @@ wts restart                                    # restart after a change that nee
 wts watch                                      # optional: the floating button, switch with a click
 ```
 
-Agents use `wts_switch` / `wts_restart` instead of `npm run dev`; the hook blocks the latter.
+Agents use `wts_switch` / `wts_restart` instead of `npm run dev`; the hook blocks the latter. A one-shot command a service lists under `oneShot` in wts.json (an app's migrate run) is let through `wts env <service> -- <command>`.
 
 *Proxy mode*: you run the servers, wts forwards the fixed ports.
 
@@ -286,6 +286,7 @@ selected one), give the frontend its backend's address through [`env`](#per-work
 | `services.<name>.port` | the fixed port the browser or app uses | yes |
 | `services.<name>.cmd` | run mode: the start command, run as-is in `dir`. Proxy mode: optional; with an `env` (which gives it `{self.port}`) the start hint runs it | run mode |
 | `services.<name>.targets` | proxy mode: the port range where each worktree runs this service | proxy mode |
+| `services.<name>.oneShot` | run mode: commands that exit on their own, e.g. `["dotnet run --project src/Api --migrate"]`. An agent may run exactly `wts env <name> -- <command>` for these; the hook blocks every other dev-server start. Default: none | no |
 | `services.<name>.env` | environment variables for the service, `{ "NAME": "template" }` ([Per-worktree env](#per-worktree-env)) | no |
 | `resources.<name>.create` / `.drop` | commands that create and remove something each worktree needs of its own ([Per-worktree resources](#per-worktree-resources)) | no |
 | `resources.<name>.dir` | folder both commands run in, relative to the worktree root (default `.`) | no |

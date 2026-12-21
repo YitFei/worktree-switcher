@@ -6,6 +6,13 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `services.<name>.oneShot` in wts.json: commands that exit on their own (an app's migrate run, e.g.
+  `"oneShot": ["dotnet run --project src/Api --migrate"]`). The `wts hook` lets exactly
+  `wts env <service> -- <that command>` through, per command segment, so a migrate run is no longer
+  refused as a dev server. Default: none. `npm run dev`, `vite`, `dotnet run` / `dotnet watch` for the server,
+  an extra argument, another service's command and a migrate run chained with a server start stay blocked.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
@@ -14,6 +21,12 @@ All notable changes are listed here. The format follows
   `Host=...;Port=...;Database=...;Username=...;Password=...` (SQL Server `Server=host,port;...;User Id=...`,
   MySQL `Uid=...;Pwd=...`). A password with `;`, quotes, `=` or spaces is quoted. Computed when used,
   never stored. A .NET service no longer needs app code to turn the `postgresql://` URI into key=value.
+
+### Changed
+- `wts env` (listing), `wts port` and the `wts_port` MCP tool mask passwords: a database password
+  in a listed value or connection string is shown as `***`, so it no longer lands in a terminal, a log or an
+  agent's context. `wts env <service> --dotenv` and `wts env <service> -- <command>` still give the real
+  values (for a file or a process).
 
 ## [0.2.1] - 2026-12-11
 

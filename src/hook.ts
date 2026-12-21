@@ -13,6 +13,21 @@ const DEV_SERVERS: RegExp[] = [
   /\bdotnet\s+run\b/i,
   /\bdotnet\s+watch\b(?!\s+(test|build)\b)/i,
 ];
+// One-shot commands that exit on their own (an app's migrate run) are not dev servers. wts.json
+// names them per service ("oneShot"): a command segment is exempt only when it is exactly
+// `wts env <service> -- <one of that service's oneShot commands>`, judged per segment, so
+// a chained `... && dotnet run` or an extra argument stays blocked. Default: none.
+export type OneShot = Record<string, string[]>;
+const SEGMENT_SPLIT = /&&|\|\||[;&|\n]/;
+const WTS_ENV = /^\s*(?:npx\s+)?wts\s+env\s+(\S+)\s+--\s+(.+?)\s*$/i;
+const words = (s: string) => executableText(s).trim().split(/\s+/).join(" ");
+function isOneShot(seg: string, oneShot: OneShot): boolean {
+  const m = WTS_ENV.exec(seg);
+  return !!m && (oneShot[m[1]] ?? []).some((c) => words(c) === words(m[2]));
+}
+function startsDevServer(cmd: string, oneShot: OneShot): boolean {
+  return cmd.split(SEGMENT_SPLIT).some((seg) => DEV_SERVERS.some((re) => re.test(seg)) && !isOneShot(seg, oneShot));
+}
 const FORCE = /\bwts\b[^;&|]*\s--force\b/i;
 
 /**
@@ -30,12 +45,12 @@ export function executableText(cmd: string): string {
  * Why this command must not be run by an agent in a wts-managed worktree, or null.
  * In proxy mode agents start their own dev servers, so only lock overrides are refused.
  */
-export function checkCommand(raw: string, mode: Mode = "run"): string | null {
+export function checkCommand(raw: string, mode: Mode = "run", oneShot: OneShot = {}): string | null {
   const cmd = executableText(raw);
   if (FORCE.test(cmd)) {
     return "agents may not override a wts lock (--force). The user locked the dev servers on purpose: tell them instead.";
   }
-  if (mode === "run" && DEV_SERVERS.some((re) => re.test(cmd))) {
+  if (mode === "run" && startsDevServer(cmd, oneShot)) {
     return "this repo's dev servers are managed by wts (wts.json). Do not start them yourself: call the wts_switch MCP tool (or run `wts switch`) to run them from your worktree, and wts_status / wts_logs to inspect. If wts refuses, tell the user.";
   }
   return null;
@@ -47,10 +62,18 @@ export function commandDir(cmd: string, cwd: string): string {
   return m ? path.resolve(cwd, m[1].replace(/^["']|["']$/g, "")) : cwd;
 }
 
-/** The wts mode of the worktree containing `dir`, or null when it has no (valid) wts.json. */
-function modeOf(dir: string): Mode | null {
+export interface HookConfig {
+  mode: Mode;
+  oneShot: OneShot;
+}
+
+/** The wts mode and one-shot commands of the worktree containing `dir`, or null when it has no (valid) wts.json. */
+function configOf(dir: string): HookConfig | null {
   try {
-    return loadConfig(worktreeRoot(dir)).mode;
+    const cfg = loadConfig(worktreeRoot(dir));
+    const oneShot: OneShot = {};
+    for (const [name, s] of Object.entries(cfg.services)) if (s.oneShot) oneShot[name] = s.oneShot;
+    return { mode: cfg.mode, oneShot };
   } catch {
     return null;
   }
@@ -63,13 +86,13 @@ interface HookInput {
 }
 
 /** Decision for one PreToolUse event: exit code + message. */
-export function decide(input: HookInput, mode: (dir: string) => Mode | null = modeOf): { code: 0 | 2; message?: string } {
+export function decide(input: HookInput, config: (dir: string) => HookConfig | null = configOf): { code: 0 | 2; message?: string } {
   if (input.tool_name !== "Bash" && input.tool_name !== "PowerShell") return { code: 0 };
   const cmd = input.tool_input?.command;
   if (typeof cmd !== "string") return { code: 0 };
   if (!checkCommand(cmd)) return { code: 0 }; // cheap text check first: no git / config read for most commands
-  const m = mode(commandDir(cmd, input.cwd ?? process.cwd()));
-  const reason = m ? checkCommand(cmd, m) : null;
+  const cfg = config(commandDir(cmd, input.cwd ?? process.cwd()));
+  const reason = cfg ? checkCommand(cmd, cfg.mode, cfg.oneShot) : null;
   if (!reason) return { code: 0 };
   return { code: 2, message: `Blocked by wts: ${reason}` };
 }
