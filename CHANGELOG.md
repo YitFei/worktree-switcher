@@ -6,12 +6,12 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-- The `wts hook` no longer blocks a one-shot migrate run through `wts env`
-  (`wts env <service> -- dotnet run ... --migrate`); it exits on its own, so it is not a dev server.
-  Only that exact shape is let through, per command: `npm run dev`, `vite`, `dotnet run` / `dotnet watch`
-  for the server, `dotnet run --migrate` without `wts env`, and a migrate run chained with a server start
-  are still blocked.
+### Added
+- `services.<name>.oneShot` in wts.json: commands that exit on their own (an app's migrate run, e.g.
+  `"oneShot": ["dotnet run --project src/Api --migrate"]`). The `wts hook` lets exactly
+  `wts env <service> -- <that command>` through, per command segment, so a migrate run is no longer
+  refused as a dev server. Default: none. `npm run dev`, `vite`, `dotnet run` / `dotnet watch` for the server,
+  an extra argument, another service's command and a migrate run chained with a server start stay blocked.
 
 ## [0.3.0] - 2026-12-18
 

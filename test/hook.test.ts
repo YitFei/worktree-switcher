@@ -40,24 +40,38 @@ test("builds, tests and normal wts use are allowed", () => {
   for (const cmd of allowed) assert.equal(checkCommand(cmd), null, `should allow: ${cmd}`);
 });
 
-test("a one-shot migrate run through wts env is allowed; servers stay blocked", () => {
+test("one-shot commands named in wts.json are allowed through wts env; servers stay blocked", () => {
+  // ttk-central's case: its api service lists its migrate run
+  const oneShot = { api: ["dotnet run --project src/Api --migrate"] };
+  const check = (cmd: string, os: Record<string, string[]> = oneShot) => checkCommand(cmd, "run", os);
   const allowed = [
     "wts env api -- dotnet run --project src/Api --migrate",
-    "wts env api -- dotnet run --project src/Api -- --migrate",
-    "cd backend && wts env api -- dotnet run --migrate",
+    "wts env api --   dotnet run  --project src/Api --migrate",
+    "cd backend && wts env api -- dotnet run --project src/Api --migrate",
   ];
-  for (const cmd of allowed) assert.equal(checkCommand(cmd), null, `should allow: ${cmd}`);
+  for (const cmd of allowed) assert.equal(check(cmd), null, `should allow: ${cmd}`);
   const blocked = [
     "wts env api -- dotnet run --project src/Api",
-    "wts env api -- dotnet watch run --migrate-later",
+    "wts env api -- dotnet run --project src/Api --migrate --urls http://0.0.0.0:1",
+    "wts env web -- dotnet run --project src/Api --migrate",
     "wts env web -- npm run dev",
-    "wts env web -- vite --migrate",
-    "dotnet run --migrate",
-    "wts env api -- dotnet run --migrate && dotnet run",
-    "wts env api -- dotnet run --migrate; npm run dev",
-    "npm run dev && wts env api -- dotnet run --migrate",
+    "wts env api -- npm run dev",
+    "wts env api -- vite",
+    "dotnet run --project src/Api --migrate",
+    "wts env api -- dotnet run --project src/Api --migrate && dotnet run",
+    "wts env api -- dotnet run --project src/Api --migrate; npm run dev",
+    "npm run dev && wts env api -- dotnet run --project src/Api --migrate",
   ];
-  for (const cmd of blocked) assert.ok(checkCommand(cmd), `should block: ${cmd}`);
+  for (const cmd of blocked) assert.ok(check(cmd), `should block: ${cmd}`);
+  // default: no oneShot configured, the same migrate run is blocked
+  assert.ok(check("wts env api -- dotnet run --project src/Api --migrate", {}), "blocked without a oneShot setting");
+});
+
+test("decide reads oneShot from the worktree's config", () => {
+  const cfg = () => ({ mode: "run" as const, oneShot: { api: ["dotnet run --migrate"] } });
+  const run = (command: string) => decide({ tool_name: "Bash", cwd: "C:\\wt", tool_input: { command } }, cfg);
+  assert.equal(run("wts env api -- dotnet run --migrate").code, 0);
+  assert.equal(run("wts env api -- dotnet run").code, 2);
 });
 
 test("text that only mentions a dev server is not blocked", () => {
@@ -79,7 +93,7 @@ test("a leading cd decides which worktree is checked", () => {
 });
 
 test("only Bash/PowerShell calls in a wts-managed worktree are blocked", () => {
-  const managed = (dir: string) => (dir.startsWith("C:\\managed") ? ("run" as const) : null);
+  const managed = (dir: string) => (dir.startsWith("C:\\managed") ? { mode: "run" as const, oneShot: {} } : null);
   const run = (tool: string, cwd: string, command = "npm run dev") => decide({ tool_name: tool, cwd, tool_input: { command } }, managed);
   assert.equal(run("Bash", "C:\\managed\\wt").code, 2);
   assert.match(run("PowerShell", "C:\\managed\\wt").message!, /wts_switch/);
@@ -90,8 +104,8 @@ test("only Bash/PowerShell calls in a wts-managed worktree are blocked", () => {
 });
 
 test("proxy mode: agents start their own dev servers, lock overrides stay blocked", () => {
-  const proxy = () => "proxy" as const;
-  const run = (command: string) => decide({ tool_name: "Bash", cwd: "C:\wt", tool_input: { command } }, proxy);
+  const proxy = () => ({ mode: "proxy" as const, oneShot: {} });
+  const run = (command: string) => decide({ tool_name: "Bash", cwd: "C:\\wt", tool_input: { command } }, proxy);
   assert.equal(run("npm run dev").code, 0);
   assert.equal(run("dotnet watch run").code, 0);
   assert.equal(run("wts switch --force").code, 2);
