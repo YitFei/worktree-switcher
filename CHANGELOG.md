@@ -6,6 +6,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
 ### Added
 - `services.<name>.oneShot` in wts.json: commands that exit on their own (an app's migrate run, e.g.
   `"oneShot": ["dotnet run --project src/Api --migrate"]`). The `wts hook` lets exactly
@@ -179,7 +181,8 @@ The first public release. Windows only, Node 22+.
   `--dry-run`, `--no-mcp`, `--no-hook`) and prints the Codex snippet.
 - A demo in `examples/demo`: a Node.js frontend and a Node.js backend, with no dependencies.
 
-[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/YitFei/worktree-switcher/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/YitFei/worktree-switcher/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/YitFei/worktree-switcher/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/YitFei/worktree-switcher/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/YitFei/worktree-switcher/compare/v0.1.3...v0.2.0
